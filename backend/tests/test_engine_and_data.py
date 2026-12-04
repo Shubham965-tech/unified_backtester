@@ -240,16 +240,64 @@ class DhanFieldsTest(unittest.TestCase):
         with patch.object(ds, "DhanClient", return_value=Broken()):
             fields = ds.build_fields(self.ohlcv, ["AAA", "BBB"], include_external_scores=False)
         self.assertIn("vwap", fields)
-        self.assertNotIn("atm_iv", fields)
+        self.assertTrue(fields["atm_iv"].isna().all().all())        # advertised, so it exists, but empty
 
-    def test_rejected_credentials_disable_dhan_but_not_core_fields(self):
+    def test_rejected_token_falls_back_to_yahoo_for_price_fields(self):
         class Denied(FakeDhan):
             def intraday(self, *a):
                 raise PermissionError("expired")
-        with patch.object(ds, "DhanClient", return_value=Denied()):
+        fake = Denied()
+        with patch.object(ds, "DhanClient", return_value=fake):
             fields = ds.build_fields(self.ohlcv, ["AAA", "BBB"], include_external_scores=False)
-        self.assertNotIn("vwap", fields)
-        self.assertIn("momentum_20", fields)                             # core fields still served
+        o = self.ohlcv
+        pd.testing.assert_frame_equal(fields["vwap"], (o["high"] + o["low"] + o["close"]) / 3)
+        pd.testing.assert_frame_equal(fields["intraday_close"], o["close"])
+        self.assertTrue(fields["fut_oi"].isna().all().all())          # no Yahoo equivalent: honest NaN
+        self.assertIn("momentum_20", fields)
+        self.assertEqual(len(fake.calls), 0)                           # after the rejection nothing else is requested
+
+    def test_short_gap_is_bridged_and_long_gap_falls_back_to_yahoo(self):
+        ohlcv = make_ohlcv(days=14, tickers=("AAA", "BBB"))
+        raw = pd.DataFrame(50.0, ohlcv["close"].index, ["AAA", "BBB"])
+        raw.iloc[0, 0] = np.nan          # one missing day at the very front: nothing to bridge from
+        raw.iloc[3:5, 0] = np.nan        # two days: bridged
+        raw.iloc[8:11, 0] = np.nan       # three days: Yahoo
+        raw.iloc[7:, 1] = np.nan         # trailing outage of 7 days: Yahoo
+        out = ds.complete_dhan_fields({"dhan_close": raw}, ohlcv)["dhan_close"]
+        close = ohlcv["close"]
+        self.assertTrue(np.isnan(out["AAA"].iloc[0]))
+        self.assertTrue((out["AAA"].iloc[3:5] == 50.0).all())
+        pd.testing.assert_series_equal(out["AAA"].iloc[8:11], close["AAA"].iloc[8:11])
+        self.assertTrue((out["AAA"].iloc[[1, 2, 5, 6, 7, 11, 12, 13]] == 50.0).all())
+        self.assertTrue((out["BBB"].iloc[:7] == 50.0).all())
+        pd.testing.assert_series_equal(out["BBB"].iloc[7:], close["BBB"].iloc[7:])
+
+    def test_trailing_one_day_lag_is_bridged(self):
+        ohlcv = make_ohlcv(days=10, tickers=("AAA",))
+        raw = pd.DataFrame(50.0, ohlcv["close"].index, ["AAA"])
+        raw.iloc[-1, 0] = np.nan         # today's bar not published yet
+        out = ds.complete_dhan_fields({"fut_oi": raw}, ohlcv)["fut_oi"]
+        self.assertEqual(out["AAA"].iloc[-1], 50.0)
+
+    def test_cached_rows_survive_a_download_failure_and_missing_days_are_retried(self):
+        fake, info = FakeDhan(), {"equity_id": 11}
+        fetch = lambda a, b: ds._fetch_intraday(fake, info, a, b)
+
+        def down(a, b):
+            raise RuntimeError("down")
+        ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-09", fetch)
+        self.assertEqual(len(ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-14", down)), 5)
+        self.assertEqual(len(ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-14", fetch)), 8)
+        self.assertEqual(fake.calls[-1][2], "2026-01-09")             # retried from the last day with data
+
+    def test_rolling_window_costs_one_small_request(self):
+        fake, info = FakeDhan(), {"equity_id": 11}
+        fetch = lambda a, b: ds._fetch_intraday(fake, info, a, b)
+        ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-16", fetch)
+        before = len(fake.calls)
+        out = ds._dhan_cached("intraday", "AAA", "2026-01-06", "2026-01-19", fetch)   # front day dropped, a day added
+        self.assertEqual(len(fake.calls) - before, 1)
+        self.assertEqual((out.index.min(), out.index.max()), (pd.Timestamp("2026-01-06"), pd.Timestamp("2026-01-19")))
 
 
 class CatalogTest(unittest.TestCase):
