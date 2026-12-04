@@ -182,7 +182,9 @@ class FakeDhan:
                                "volume": [2] * n, "spot": [100.0] * n}) if n else pd.DataFrame()
 
 
-class DhanFieldsTest(unittest.TestCase):
+class DhanCase(unittest.TestCase):
+    """Shared fixture: Dhan credentials in env, temp cache dir, fake scrip master, no sleeping."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -195,6 +197,8 @@ class DhanFieldsTest(unittest.TestCase):
         os.environ.pop("DHAN_DATASETS", None)
         self.ohlcv = make_ohlcv(days=10, tickers=("AAA", "BBB"))
 
+
+class DhanFieldsTest(DhanCase):
     def test_build_fields_adds_raw_and_engineered_dhan_fields(self):
         fake = FakeDhan()
         with patch.object(ds, "DhanClient", return_value=fake):
@@ -342,6 +346,93 @@ class EndToEndTest(unittest.TestCase):
                                universe_mask_and_meta=(mask, {}), include_external_scores=False)
         self.assertEqual(data["tickers"], ["AAA", "BBB", "CCC"])
         self.assertIn("momentum_20", data["fields"])
+
+
+def dhan_status(yahoo, problem=None, last="2026-12-03"):
+    return {"dhan": {"problem": problem, "yahoo": yahoo, "last_date": last, "n_tickers": 50}}
+
+
+def yahoo_entry(field, first, last, tickers=50):
+    return {"field": field, "first": first, "last": last, "tickers": tickers}
+
+
+class DataNoticeTest(unittest.TestCase):
+    def test_no_notice_when_dhan_not_configured_or_nothing_fell_back(self):
+        self.assertEqual(ds.data_notices({}, "rank(vwap)", "2026-01-01", "2026-12-03"), [])
+        self.assertEqual(ds.data_notices(dhan_status([]), "rank(vwap)", "2026-01-01", "2026-12-03"), [])
+
+    def test_ongoing_outage_says_dhan_is_not_connected_and_names_yf(self):
+        status = dhan_status([yahoo_entry("vwap", "2026-11-28", "2026-12-03")], problem="Dhan rejected the credentials (HTTP 401).")
+        (msg,) = ds.data_notices(status, "rank(vwap)", "2026-01-01", "2026-12-03")
+        self.assertIn("Dhan is not connected", msg)
+        self.assertIn("YF is the fallback for vwap from 2026-11-28 to 2026-12-03", msg)
+        self.assertIn("mismatches are possible", msg)
+        self.assertNotIn("Yahoo", msg)            # the frontend would rewrite that to a generic phrase
+
+    def test_outage_without_a_connection_problem_is_worded_as_missing_data(self):
+        status = dhan_status([yahoo_entry("vwap", "2026-11-28", "2026-12-03")])
+        self.assertIn("Dhan has no recent data", ds.data_notices(status, "rank(vwap)", "2026-01-01", "2026-12-03")[0])
+
+    def test_only_fields_the_expression_uses_are_reported_including_via_engineered_fields(self):
+        status = dhan_status([yahoo_entry("vwap", "2026-11-28", "2026-12-03"), yahoo_entry("intraday_close", "2026-11-28", "2026-12-03"),
+                              yahoo_entry("dhan_close", "2026-11-28", "2026-12-03")])
+        self.assertEqual(ds.data_notices(status, "rank(momentum_20)", "2026-01-01", "2026-12-03"), [])
+        (msg,) = ds.data_notices(status, "rank(vwap_dev)", "2026-01-01", "2026-12-03")   # vwap_dev needs vwap + intraday_close
+        self.assertIn("intraday_close, vwap from", msg)
+        self.assertNotIn("dhan_close", msg)
+
+    def test_history_before_dhan_starts_is_mentioned_without_saying_dhan_is_down(self):
+        status = dhan_status([yahoo_entry("vwap", "2017-01-02", "2020-06-30", tickers=48)])
+        (msg,) = ds.data_notices(status, "rank(vwap)", "2018-01-01", "2026-12-03")
+        self.assertTrue(msg.startswith("YF supplied vwap from 2018-01-01 to 2020-06-30 (48 of 50 symbols)"))
+        self.assertNotIn("not connected", msg)
+
+    def test_fallback_outside_the_backtest_window_is_ignored(self):
+        status = dhan_status([yahoo_entry("vwap", "2017-01-02", "2017-06-30")])
+        self.assertEqual(ds.data_notices(status, "rank(vwap)", "2018-01-01", "2026-12-03"), [])
+
+
+class DhanOutageEndToEndTest(DhanCase):
+    """A rejected token reaches the run result as a warning the frontend already renders."""
+
+    def test_warning_reaches_the_result_and_two_day_lag_stays_silent(self):
+        import results
+
+        class Denied(FakeDhan):
+            def intraday(self, *a):
+                raise PermissionError("Dhan rejected the credentials (HTTP 401).")
+        ohlcv = make_ohlcv(days=260, tickers=tuple("ABCDEFGH"))
+        mask = ohlcv["close"].notna()
+        meta = {"name": "NIFTY50", "point_in_time": False, "survivorship_bias_risk": True}
+        info = {t: {"equity_id": i, "tick_size": 5, "mtf_leverage": 1, "lot_size": None, "freeze_qty": None}
+                for i, t in enumerate("ABCDEFGH")}
+
+        def run(expression):
+            with patch.object(ds, "resolve_dhan_instruments", return_value=info), \
+                 patch.object(ds, "DhanClient", return_value=Denied()):
+                return engine.run_backtest(expression, "NIFTY50", "2026-06-01", str(ohlcv["close"].index.max().date()), ohlcv=ohlcv,
+                                           universe_mask_and_meta=(mask, meta), benchmark_price=ohlcv["close"].mean(axis=1),
+                                           include_external_scores=False, _skip_tracker=True)
+        used = run("rank(vwap_dev)")
+        (notice,) = used.universe_metadata["data_notices"]
+        self.assertIn("Dhan is not connected", notice)
+        self.assertEqual(run("rank(momentum_20)").universe_metadata["data_notices"], [])
+        config = {"data_mode": "x", "start": "2026-06-01", "end": "2026-12-31"}
+        envelope = {"result": {"universe_metadata": {**used.universe_metadata, "data_assets": 8, "requested_assets": 8}}}
+        self.assertIn(notice, results.adapt_result(envelope, 1.0, config)["warnings"])
+
+
+class ThrottleTest(DhanCase):
+    def test_a_ticker_checked_within_the_hour_is_not_requested_again(self):
+        fake, info = FakeDhan(), {"equity_id": 11}
+        fetch = lambda a, b: ds._fetch_intraday(fake, info, a, b)
+        ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-18", fetch)      # 18th is a Sunday: last data is the 16th
+        calls = len(fake.calls)
+        ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-18", fetch)
+        self.assertEqual(len(fake.calls), calls)
+        with patch.object(ds, "DHAN_REFRESH_SECONDS", 0):
+            ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-18", fetch)
+        self.assertGreater(len(fake.calls), calls)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from data_source import (  # noqa: F401  (re-exported: app/runs/assistant use en
     fetch_benchmark, get_universe, get_universe_tickers, get_universe_mask, load_static_universe,
     fetch_shares_outstanding, build_market_cap_matrix, EXTERNAL_FIELD_METADATA, load_external_score,
     register_external_scores, compute_features, rsi, atr, macd, BENCHMARK_TICKERS,
-    get_data, field_catalog,
+    get_data, field_catalog, data_notices,
 )
 
 # Tester-owned settings live on the same CONFIG dict the data layer reads.
@@ -1412,6 +1412,7 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
         "n_assets": int(mask.any(axis=0).sum()),
         "data_assets": int(close.notna().any(axis=0).sum()),
         "requested_assets": len(tickers),
+        "data_notices": data_notices(data["status"], expression, str(pd.Timestamp(start).date()), str(pd.Timestamp(end).date())),
     }
 
     if alpha_actionable.empty:

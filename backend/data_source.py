@@ -3,13 +3,14 @@ score CSVs, engineered features and (when credentials are set) Dhan data. The te
 (alpha_engine.py) imports everything it needs from here.
 
 Public API - other modules should get data only through these:
-  get_data(universe, start, end, ...)  -> {tickers, ohlcv, fields, mask, universe_meta}
+  get_data(universe, start, end, ...)  -> {tickers, ohlcv, fields, mask, universe_meta, status}
   fetch_benchmark(universe, dates)     -> index level series
   field_catalog()                      -> {native, engineered, docs} of the fields currently served
   configure_dhan(id, token)            -> enable Dhan fields without environment variables
                                           (normally: DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN in backend/.env)
   python data_source.py [UNIVERSE]     -> warm every cache from the command line"""
 
+import ast
 import glob
 import importlib.util
 import json
@@ -501,6 +502,7 @@ DHAN_CHUNK_DAYS = {"daily": 1000, "intraday": 90, "options": 30}   # per-request
 DHAN_DATASETS = ("master", "intraday", "futures", "options")
 DHAN_MAX_GAP_DAYS = 2      # up to this many missing trading days in a row are bridged with the last Dhan value
 DHAN_FALLBACK_AFTER = 3    # this many or more missing days in a row: price/volume fields switch to Yahoo
+DHAN_REFRESH_SECONDS = 3600  # a ticker already checked this recently (for this end date) is not re-requested
 _DHAN_OVERRIDE = {}
 
 
@@ -716,7 +718,7 @@ def _dhan_cached(dataset, ticker, start, end, fetch) -> pd.DataFrame:
     day that actually has data, so days Dhan was missing are retried on the next run; a ticker
     with no data at all is recorded as covered and not re-requested."""
     parquet, meta_path = _dhan_cache_paths(dataset, ticker)
-    have, from_, covered_from = pd.DataFrame(), pd.Timestamp(start), start
+    have, from_, covered_from, recent = pd.DataFrame(), pd.Timestamp(start), start, False
     if os.path.exists(meta_path):
         with open(meta_path) as fh:
             meta = json.load(fh)
@@ -725,8 +727,11 @@ def _dhan_cached(dataset, ticker, start, end, fetch) -> pd.DataFrame:
                 have = pd.read_parquet(parquet)
             from_ = max(pd.Timestamp(start), pd.Timestamp(meta["end"]))
             covered_from = meta["start"]
+            # Last data day is behind `end` (weekend, today's bar not out): don't ask again every run.
+            recent = (time.time() - meta.get("checked", 0) < DHAN_REFRESH_SECONDS
+                      and pd.Timestamp(end) <= pd.Timestamp(meta.get("checked_end", "1900-01-01")))
     df = have
-    if from_ < pd.Timestamp(end):
+    if from_ < pd.Timestamp(end) and not recent:
         try:
             new = fetch(from_.strftime("%Y-%m-%d"), end)
         except _DhanSkipped:
@@ -742,7 +747,8 @@ def _dhan_cached(dataset, ticker, start, end, fetch) -> pd.DataFrame:
                 df.to_parquet(parquet)
             covered_end = min(df.index.max(), pd.Timestamp(end)).strftime("%Y-%m-%d") if not df.empty else end
             with open(meta_path, "w") as fh:
-                json.dump({"start": covered_from, "end": covered_end}, fh)
+                json.dump({"start": covered_from, "end": covered_end,
+                           "checked": time.time(), "checked_end": end}, fh)
             if not df.equals(have):
                 bump_data_version()
     if df.empty:
@@ -939,10 +945,11 @@ def field_catalog() -> dict:
 
 # --- Assembly --------------------------------------------------------------------------
 
-def get_dhan_fields(tickers, dates: pd.DatetimeIndex, progress=None, client=None) -> dict:
+def get_dhan_fields(tickers, dates: pd.DatetimeIndex, progress=None, client=None, status: dict = None) -> dict:
     """Raw Dhan matrices (date x ticker, aligned to `dates`) as far as Dhan and the cache can
-    serve them. A ticker or dataset that fails is simply missing here; once the token is
-    rejected the rest of the run is served from the cache without further requests."""
+    serve them. A ticker or dataset that fails is simply missing here. Once the token is
+    rejected or Dhan cannot be reached, the rest of the run is served from the cache without
+    further requests, and `status["problem"]` says why."""
     if client is None:
         client = DhanClient(*_dhan_credentials())
     datasets = dhan_datasets()
@@ -958,9 +965,12 @@ def get_dhan_fields(tickers, dates: pd.DatetimeIndex, progress=None, client=None
                 raise _DhanSkipped()
             try:
                 return _DHAN_FETCHERS[name](client, info[t], a, b)
-            except PermissionError as e:
+            except (PermissionError, httpx.TransportError) as e:
                 rejected.append(e)
-                print(f"[dhan] {e} Serving cached data only for the rest of this run.")
+                problem = str(e) if isinstance(e, PermissionError) else f"Dhan could not be reached ({type(e).__name__})."
+                if status is not None:
+                    status["problem"] = problem
+                print(f"[dhan] {problem} Serving cached data only for the rest of this run.")
                 raise
         return run
 
@@ -1013,7 +1023,7 @@ def _nan_runs(m: pd.DataFrame) -> pd.DataFrame:
     return m.isna().apply(run)
 
 
-def complete_dhan_fields(raw: dict, ohlcv: dict) -> dict:
+def complete_dhan_fields(raw: dict, ohlcv: dict, status: dict = None) -> dict:
     """Turn whatever Dhan served into a full set of matrices, one per field the catalog advertises.
     - a run of 1..DHAN_MAX_GAP_DAYS missing trading days (today's bar not out yet, a one-day
       hole) is bridged with the last Dhan value; a gap at the very front of the window with
@@ -1021,7 +1031,8 @@ def complete_dhan_fields(raw: dict, ohlcv: dict) -> dict:
     - a run of DHAN_FALLBACK_AFTER or more missing days is replaced by Yahoo data for the fields
       Yahoo can supply (price, volume, VWAP approximation); other fields stay NaN there
     - a field Dhan supplied nothing for becomes an all-NaN matrix (or all-Yahoo, if it has an
-      equivalent), so an expression using it evaluates instead of failing."""
+      equivalent), so an expression using it evaluates instead of failing.
+    When `status` is given, each field that took Yahoo values is appended to status["yahoo"]."""
     nan = pd.DataFrame(np.nan, index=ohlcv["close"].index, columns=ohlcv["close"].columns)
     yahoo = _yahoo_equivalents(ohlcv)
     out = {}
@@ -1032,34 +1043,74 @@ def complete_dhan_fields(raw: dict, ohlcv: dict) -> dict:
                 run = _nan_runs(m)
                 m = m.where(~(m.isna() & (run <= DHAN_MAX_GAP_DAYS)), m.ffill())
                 if name in yahoo:
-                    m = m.mask(m.isna() & (run >= DHAN_FALLBACK_AFTER), yahoo[name])
+                    fill = m.isna() & (run >= DHAN_FALLBACK_AFTER) & yahoo[name].notna()
+                    if status is not None and fill.any().any():
+                        days = fill.index[fill.any(axis=1)]
+                        status["yahoo"].append({"field": name, "first": str(days[0].date()), "last": str(days[-1].date()),
+                                                "tickers": int(fill.any(axis=0).sum())})
+                    m = m.mask(fill, yahoo[name])
             out[name] = m
     return out
 
 
-def build_fields(ohlcv: dict, tickers, include_external_scores: bool = True, progress=None) -> dict:
+def build_fields(ohlcv: dict, tickers, include_external_scores: bool = True, progress=None, status: dict = None) -> dict:
     """The one place the tester gets its field matrices from: OHLCV, engineered
-    indicators, Dhan raw + engineered fields (if enabled), external score CSVs."""
+    indicators, Dhan raw + engineered fields (if enabled), external score CSVs.
+    If `status` is given and Dhan is enabled, status["dhan"] describes where Dhan data was
+    missing (see data_notices)."""
     fields = dict(compute_features(ohlcv))
     fields.update(ohlcv)
     dates, columns = ohlcv["close"].index, list(ohlcv["close"].columns)
     if dhan_enabled():
+        dhan = {"problem": None, "yahoo": [], "last_date": str(dates.max().date()), "n_tickers": len(columns)}
+        if status is not None:
+            status["dhan"] = dhan
         try:
-            raw = get_dhan_fields(columns, dates, progress)
+            raw = get_dhan_fields(columns, dates, progress, status=dhan)
         except Exception as e:
             print(f"[dhan] could not load Dhan data ({e}); falling back to Yahoo where possible")
+            dhan["problem"] = f"Dhan data could not be loaded ({e})"
             raw = {}
-        fields.update(complete_dhan_fields(raw, ohlcv))
+        fields.update(complete_dhan_fields(raw, ohlcv, status=dhan))
         fields.update(compute_dhan_features(fields))
     if include_external_scores:
         fields = register_external_scores(fields, dates, tickers)
     return fields
 
 
+def data_notices(status: dict, expression: str, start: str, end: str) -> list:
+    """User-facing warnings about Yahoo (YF) data standing in for Dhan data, limited to the
+    fields `expression` actually uses (directly or through an engineered Dhan field) and to
+    the backtest window. A gap of up to DHAN_MAX_GAP_DAYS days is bridged silently, so a
+    notice only appears once Dhan has been missing for DHAN_FALLBACK_AFTER days or more.
+    "YF" is spelled that way on purpose: the frontend rewrites "Yahoo Finance" to a generic phrase."""
+    dhan = (status or {}).get("dhan")
+    if not dhan or not dhan["yahoo"]:
+        return []
+    try:
+        names = {n.id for n in ast.walk(ast.parse(expression, mode="eval")) if isinstance(n, ast.Name)}
+        names |= {raw for n in names if n in DHAN_ENGINEERED for raw in DHAN_ENGINEERED[n][0]}
+    except SyntaxError:
+        names = None   # cannot tell which fields are used: warn about all of them
+    used = [e for e in dhan["yahoo"]
+            if (names is None or e["field"] in names) and e["first"] <= end and e["last"] >= start]
+    if not used:
+        return []
+    first, last = max(min(e["first"] for e in used), start), min(max(e["last"] for e in used), end)
+    fields = ", ".join(sorted(e["field"] for e in used))
+    symbols = f"{max(e['tickers'] for e in used)} of {dhan['n_tickers']} symbols"
+    caveat = ("Some mismatches are possible: YF prices are split/dividend adjusted and its VWAP is approximate, "
+              "and Dhan-only futures and options fields have no values on those days.")
+    if end >= dhan["last_date"] and any(e["last"] >= dhan["last_date"] for e in used):
+        why = "Dhan is not connected" if dhan["problem"] else "Dhan has no recent data"
+        return [f"{why}, so YF is the fallback for {fields} from {first} to {last} ({symbols}). {caveat}"]
+    return [f"YF supplied {fields} from {first} to {last} ({symbols}), where Dhan had no data. {caveat}"]
+
+
 def get_data(universe: str, start: str, end: str, *, ohlcv: dict = None, fields: dict = None,
              universe_mask_and_meta: tuple = None, market_cap: pd.DataFrame = None,
              include_external_scores: bool = True, progress=None) -> dict:
-    """Everything a backtest needs in one call: {tickers, ohlcv, fields, mask, universe_meta}.
+    """Everything a backtest needs in one call: {tickers, ohlcv, fields, mask, universe_meta, status}.
     Any piece passed in (tests, cached runs) is used as-is instead of being fetched."""
     tickers = (list(ohlcv["close"].columns) if ohlcv is not None and universe_mask_and_meta is not None
                else get_universe_tickers(universe))
@@ -1068,9 +1119,11 @@ def get_data(universe: str, start: str, end: str, *, ohlcv: dict = None, fields:
         ohlcv = get_ohlcv(tickers, start=str(warmup.date()), end=end, progress=progress)
     mask, universe_meta = (get_universe(universe, ohlcv["close"], market_cap=market_cap)
                            if universe_mask_and_meta is None else universe_mask_and_meta)
+    status = {}
     if fields is None:
-        fields = build_fields(ohlcv, tickers, include_external_scores=include_external_scores, progress=progress)
-    return {"tickers": tickers, "ohlcv": ohlcv, "fields": fields, "mask": mask, "universe_meta": universe_meta}
+        fields = build_fields(ohlcv, tickers, include_external_scores=include_external_scores, progress=progress, status=status)
+    return {"tickers": tickers, "ohlcv": ohlcv, "fields": fields, "mask": mask, "universe_meta": universe_meta,
+            "status": status}
 
 
 if __name__ == "__main__":
