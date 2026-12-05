@@ -16,13 +16,7 @@ from scipy import stats
 warnings.filterwarnings("ignore")
 pd.set_option("display.width", 160)
 
-from data_source import (  # noqa: F401  (re-exported: app/runs/assistant use engine.<name>)
-    CONFIG, yf, bump_data_version, data_version, to_yf_ticker, fetch_ohlcv_single, get_ohlcv,
-    fetch_benchmark, get_universe, get_universe_tickers, get_universe_mask, load_static_universe,
-    fetch_shares_outstanding, build_market_cap_matrix, EXTERNAL_FIELD_METADATA, load_external_score,
-    register_external_scores, compute_features, rsi, atr, macd, BENCHMARK_TICKERS,
-    get_data, field_catalog, data_notices,
-)
+from data_source import CONFIG, EXTERNAL_FIELD_METADATA, data_notices, data_version, field_catalog, get_data
 
 # Tester-owned settings live on the same CONFIG dict the data layer reads.
 CONFIG.update({
@@ -1388,7 +1382,8 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
     if progress:
         progress("Preparing market data")
     data = get_data(universe, start, end, ohlcv=ohlcv, fields=fields, universe_mask_and_meta=universe_mask_and_meta,
-                    market_cap=market_cap, include_external_scores=include_external_scores, progress=progress)
+                    market_cap=market_cap, benchmark=benchmark_price, include_external_scores=include_external_scores,
+                    progress=progress)
     tickers, ohlcv, fields_full = data["tickers"], data["ohlcv"], data["fields"]
     mask_full, universe_meta = data["mask"], data["universe_meta"]
     if progress:
@@ -1455,9 +1450,8 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
     exposures = exposure_series(bt["weights"])
     qsummary = quantile_analysis(alpha_actionable, fwd_returns, n_buckets=10)
 
-    # Explicit benchmark injection supports deterministic/offline validation.
-    # Production calls omit it and use the configured benchmark data provider.
-    bench_price = fetch_benchmark(universe, close.index) if benchmark_price is None else benchmark_price.reindex(close.index)
+    # get_data returns the injected benchmark (deterministic/offline validation) or the configured one.
+    bench_price = data["benchmark"].reindex(close.index) if data["benchmark"] is not None else None
     bench = benchmark_analysis(bt["net_returns"], bench_price)
 
     fields_window = {k_: (v.loc[start:end] if isinstance(v, pd.DataFrame) else v) for k_, v in fields_full.items()}

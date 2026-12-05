@@ -8,7 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 
 import alpha_engine as engine
-import data_source
+from data_source import field_docs, field_names  # noqa: F401  (the data layer owns the field list)
 from gemini_provider import (
     ANALYSIS_MODEL, MODEL, DraftWorkflowError, WorkflowTimeout, enabled, model, should_fallback, should_retry,
 )
@@ -36,17 +36,6 @@ DRAFT_RULES = (
     "Use generic descriptions for the model, data source, and market universe. Avoid forecasts or claims of profitability."
 )
 CHAIN_PROMPT = ChatPromptTemplate.from_messages([("system", "{instructions}"), ("human", "{prompt}")])
-
-
-def field_names():
-    catalog = data_source.field_catalog()
-    return catalog["native"] + catalog["engineered"]
-
-
-def field_docs():
-    """Field name -> one-line meaning, in contract order, for the Gemini prompt."""
-    docs = data_source.field_catalog()["docs"]
-    return {name: docs.get(name, "") for name in field_names()}
 
 
 def validate(text):

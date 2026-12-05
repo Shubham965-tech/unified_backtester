@@ -32,4 +32,11 @@ Vite proxies the API to port 3000. Set `VITE_PROXY_TARGET` for a custom backend 
 
 The queued API accepts `POST /api/runs`, `GET /api/runs/<id>`, and `POST /api/runs/<id>/cancel`. The synchronous `POST /api/backtest` remains available. Run snapshots live in `backend/storage/backtests.sqlite3` and market history is cached in `backend/data_cache/`. Set `BACKTEST_STORAGE_DIR` to relocate snapshots. The server uses a single local worker with room for eight outstanding jobs.
 
+### Data
+
+`backend/data_source.py` is the only module that talks to a data provider. The engine, API, queue and assistant all get prices, fields, the benchmark and the field list from it (`get_data`, `field_catalog`, `field_docs`, `market_info`).
+
+- **Rolling 10 years.** It serves the last 10 years up to today (`history_window()`); the window moves with the date. Yahoo Finance prices are topped up incrementally (only days after the cached last row are downloaded, and the whole series is re-downloaded if a split or dividend rewrote history). Run `python backend/data_source.py` daily to refresh every cache and print a coverage and gap report.
+- **Dhan (optional).** Set `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` in `backend/.env` to add intraday, futures, options and scrip-master fields. A 1-2 day lag is bridged silently; from 3 missing days price, volume and VWAP fields fall back to Yahoo Finance and the run shows a warning that names the fields and dates. Without a token, no Dhan fields are offered.
+
 The uploaded notebook and product notes document the original engine and development history. This README describes the current web app.
