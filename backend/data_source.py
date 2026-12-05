@@ -35,8 +35,7 @@ warnings.filterwarnings("ignore")
 pd.set_option("display.width", 160)
 
 CONFIG = {
-    "start_date": "2018-01-01",
-    "end_date": datetime.today().strftime("%Y-%m-%d"),
+    "history_years": 10,   # rolling window kept continuous by history_window()/refresh_history()
     "cache_dir": str(Path(__file__).resolve().parent / "data_cache"),
     "universe_dir": str(Path(__file__).resolve().parent / "universes"),
     "external_scores_dir": str(Path(__file__).resolve().parent / "external_scores"),
@@ -68,6 +67,18 @@ def data_version():
     return _DATA_VERSION
 
 
+YF_REFRESH_SECONDS = 3600   # a cached Yahoo series is not re-checked more often than this
+
+
+def history_window(today=None) -> tuple:
+    """(start, end) of the rolling history the backtester is served: the last
+    CONFIG["history_years"] years up to today. Computed per call, so a long-running server
+    never works from the date it started on."""
+    end = pd.Timestamp(today or datetime.today()).normalize()
+    start = end - pd.DateOffset(years=CONFIG["history_years"])
+    return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+
 # --- Exported from notebook cell 5 ---
 
 
@@ -83,6 +94,35 @@ def _cache_path(ticker: str) -> str:
     return os.path.join(CONFIG["cache_dir"], f"{safe}.parquet")
 
 
+def _download_yf(yf_ticker: str, start, end) -> pd.DataFrame:
+    """Adjusted daily OHLCV for [start, end] (inclusive), or an empty frame."""
+    exclusive_end = (pd.Timestamp(end).normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    raw = yf.download(yf_ticker, start=pd.Timestamp(start).strftime("%Y-%m-%d"),
+                      end=exclusive_end, progress=False, auto_adjust=True, timeout=10)
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    raw = raw.rename(columns={"Open": "open", "High": "high", "Low": "low",
+                               "Close": "close", "Volume": "volume"})
+    raw = raw[["open", "high", "low", "close", "volume"]]
+    raw.index.name = "date"
+    return raw
+
+
+def _top_up(yf_ticker: str, cached: pd.DataFrame, end):
+    """Append the days after the cache's last row. Prices are split/dividend adjusted, so a
+    corporate action since the last download rewrites old history; the overlap with the cached
+    tail is compared and None is returned (caller re-downloads everything) if it moved."""
+    new = _download_yf(yf_ticker, cached.index.max() - pd.Timedelta(days=7), end)
+    if new.empty:
+        return cached
+    overlap = new.index.intersection(cached.index)
+    if len(overlap) and not np.allclose(new.loc[overlap, "close"], cached.loc[overlap, "close"], rtol=1e-3):
+        return None
+    return pd.concat([cached[cached.index < new.index.min()], new])
+
+
 def fetch_ohlcv_single(ticker: str, start: str, end: str, force_refresh: bool = False) -> pd.DataFrame:
     if yf is None:
         raise RuntimeError("Live OHLCV fetching requires yfinance. Install dependencies from requirements.txt.")
@@ -94,30 +134,29 @@ def fetch_ohlcv_single(ticker: str, start: str, end: str, force_refresh: bool = 
     if os.path.exists(path) and not force_refresh:
         cached = pd.read_parquet(path)
         cached.index = pd.to_datetime(cached.index)
-        need_start = pd.offsets.BDay().rollforward(pd.Timestamp(start).normalize())
-        need_end = pd.Timestamp(end)
-        if cached.index.min() <= need_start and cached.index.max() >= pd.offsets.BDay().rollback(need_end.normalize()):
-            return cached.loc[start:end]
+        if not cached.empty and cached.index.min() <= pd.offsets.BDay().rollforward(pd.Timestamp(start).normalize()):
+            if (cached.index.max() >= pd.offsets.BDay().rollback(pd.Timestamp(end).normalize())
+                    or time.time() - os.path.getmtime(path) < YF_REFRESH_SECONDS):
+                return cached.loc[start:end]
+            topped = _top_up(yf_ticker, cached, end)
+            if topped is not None:
+                if len(topped) != len(cached):
+                    topped.to_parquet(path)
+                    bump_data_version()
+                else:
+                    os.utime(path)          # nothing newer exists yet: don't ask again for a while
+                return topped.loc[start:end]
 
-    exclusive_end = (pd.Timestamp(end).normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    raw = yf.download(yf_ticker, start=pd.Timestamp(start).strftime("%Y-%m-%d"),
-                      end=exclusive_end, progress=False, auto_adjust=True, timeout=10)
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
-
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw.columns = raw.columns.get_level_values(0)
-    raw = raw.rename(columns={"Open": "open", "High": "high", "Low": "low",
-                               "Close": "close", "Volume": "volume"})
-    raw = raw[["open", "high", "low", "close", "volume"]]
-    raw.index.name = "date"
+    raw = _download_yf(yf_ticker, start, end)
+    if raw.empty:
+        return raw
     raw.to_parquet(path)
     return raw.loc[start:end]
 
 
 def get_ohlcv(tickers, start: str = None, end: str = None, force_refresh: bool = False, progress=None) -> dict:
-    start = start or CONFIG["start_date"]
-    end = end or CONFIG["end_date"]
+    window_start, window_end = history_window()
+    start, end = start or window_start, end or window_end
 
     per_ticker = {}
     tickers = list(tickers)
@@ -1108,28 +1147,107 @@ def data_notices(status: dict, expression: str, start: str, end: str) -> list:
 
 
 def get_data(universe: str, start: str, end: str, *, ohlcv: dict = None, fields: dict = None,
-             universe_mask_and_meta: tuple = None, market_cap: pd.DataFrame = None,
+             universe_mask_and_meta: tuple = None, market_cap: pd.DataFrame = None, benchmark: pd.Series = None,
              include_external_scores: bool = True, progress=None) -> dict:
-    """Everything a backtest needs in one call: {tickers, ohlcv, fields, mask, universe_meta, status}.
-    Any piece passed in (tests, cached runs) is used as-is instead of being fetched."""
+    """Everything a backtest needs in one call:
+    {tickers, ohlcv, fields, mask, universe_meta, benchmark, status}.
+    Price history is loaded from at least the start of the rolling window (history_window()),
+    or one year before `start` for older requests, so indicators are warm on day one.
+    Any piece passed in (tests, cached runs) is used as-is instead of being fetched; the
+    benchmark is None when it cannot be loaded (the run then reports it as unavailable)."""
     tickers = (list(ohlcv["close"].columns) if ohlcv is not None and universe_mask_and_meta is not None
                else get_universe_tickers(universe))
     if ohlcv is None:
-        warmup = min(pd.Timestamp(CONFIG["start_date"]), pd.Timestamp(start) - pd.Timedelta(days=365))
+        warmup = min(pd.Timestamp(history_window()[0]), pd.Timestamp(start) - pd.Timedelta(days=365))
         ohlcv = get_ohlcv(tickers, start=str(warmup.date()), end=end, progress=progress)
     mask, universe_meta = (get_universe(universe, ohlcv["close"], market_cap=market_cap)
                            if universe_mask_and_meta is None else universe_mask_and_meta)
+    if benchmark is None:
+        try:
+            benchmark = fetch_benchmark(universe, ohlcv["close"].index)
+        except Exception as e:
+            print(f"[benchmark] unavailable: {e}")
+    else:
+        benchmark = benchmark.reindex(ohlcv["close"].index)
     status = {}
     if fields is None:
         fields = build_fields(ohlcv, tickers, include_external_scores=include_external_scores, progress=progress, status=status)
     return {"tickers": tickers, "ohlcv": ohlcv, "fields": fields, "mask": mask, "universe_meta": universe_meta,
-            "status": status}
+            "benchmark": benchmark, "status": status}
+
+
+# --- What the other modules ask the data layer (so none of them reaches into providers) ---
+
+def field_names() -> list:
+    """Every field name an expression may use right now (core + Dhan if enabled)."""
+    catalog = field_catalog()
+    return catalog["native"] + catalog["engineered"]
+
+
+def field_docs() -> dict:
+    """Field name -> one-line meaning, in catalog order: what the Gemini assistant is told."""
+    docs = field_catalog()["docs"]
+    return {name: docs.get(name, "") for name in field_names()}
+
+
+def yfinance_available() -> bool:
+    return yf is not None
+
+
+def market_info(universe: str = None) -> dict:
+    """Data source description for the API: Dhan is named only when it is configured."""
+    return {"source": "Dhan + Yahoo Finance" if dhan_enabled() else "Yahoo Finance",
+            "universe": universe or CONFIG["default_universe"]}
+
+
+def data_dirs() -> list:
+    """Directories whose absolute paths must not leak into user-facing messages."""
+    return [CONFIG["universe_dir"], CONFIG["external_scores_dir"], CONFIG["cache_dir"]]
+
+
+# --- Keeping the rolling history continuous ---------------------------------------------
+
+def history_report(ohlcv: dict, status: dict, start: str, end: str) -> dict:
+    """Coverage and continuity of what was loaded. A session is a date most symbols traded;
+    a symbol has a gap for each session missing between its first and last data day."""
+    valid = ohlcv["close"].notna()
+    sessions = valid.index[valid.mean(axis=1) >= 0.5]
+    gaps, empty = {}, []
+    for t in valid.columns:
+        s = valid[t].reindex(sessions)
+        if not s.any():
+            empty.append(t)
+            continue
+        missing = int((~s.loc[s.idxmax():s[::-1].idxmax()]).sum())
+        if missing:
+            gaps[t] = missing
+    last = sessions.max()
+    return {"window": {"start": start, "end": end},
+            "first": str(sessions.min().date()), "last": str(last.date()),
+            "current": bool(last >= pd.offsets.BDay().rollback(pd.Timestamp(end)) - pd.offsets.BDay(DHAN_MAX_GAP_DAYS)),
+            "sessions": int(len(sessions)), "symbols": int(valid.shape[1]),
+            "symbols_without_data": empty, "symbols_with_gaps": gaps,
+            "dhan": status.get("dhan")}
+
+
+def refresh_history(universe: str = None, progress=None) -> dict:
+    """Bring every cache up to date for the rolling window (Yahoo prices, benchmark, and the
+    Dhan datasets when configured) and report coverage. Cheap to run daily: only the days
+    after each cache's last row are downloaded."""
+    universe = universe or CONFIG["default_universe"]
+    start, end = history_window()
+    tickers = get_universe_tickers(universe)
+    ohlcv = get_ohlcv(tickers, start, end, progress=progress)
+    try:
+        fetch_benchmark(universe, ohlcv["close"].index)
+    except Exception as e:
+        print(f"[benchmark] unavailable: {e}")
+    status = {}
+    build_fields(ohlcv, tickers, include_external_scores=False, progress=progress, status=status)
+    return history_report(ohlcv, status, start, end)
 
 
 if __name__ == "__main__":
-    # Warm the caches before using the web app:  python data_source.py [NIFTY50]
+    # Keep the rolling history current (run daily, e.g. from cron):  python data_source.py [NIFTY50]
     import sys
-    universe = sys.argv[1] if len(sys.argv) > 1 else CONFIG["default_universe"]
-    names = get_universe_tickers(universe)
-    built = build_fields(get_ohlcv(names, progress=print), names, include_external_scores=False, progress=print)
-    print(f"{len(built)} fields built: {sorted(built)}")
+    print(json.dumps(refresh_history(sys.argv[1] if len(sys.argv) > 1 else None, progress=print), indent=2, default=str))

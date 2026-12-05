@@ -341,10 +341,13 @@ class EndToEndTest(unittest.TestCase):
     def test_get_data_uses_supplied_pieces_without_fetching(self):
         ohlcv = make_ohlcv(days=30)
         mask = ohlcv["close"].notna()
-        with patch.object(ds, "get_ohlcv", side_effect=AssertionError("must not fetch")):
-            data = ds.get_data("NIFTY50", "2026-01-05", "2026-02-13", ohlcv=ohlcv,
+        bench = ohlcv["close"].mean(axis=1)
+        with patch.object(ds, "get_ohlcv", side_effect=AssertionError("must not fetch")), \
+             patch.object(ds, "fetch_benchmark", side_effect=AssertionError("must not fetch")):
+            data = ds.get_data("NIFTY50", "2026-01-05", "2026-02-13", ohlcv=ohlcv, benchmark=bench,
                                universe_mask_and_meta=(mask, {}), include_external_scores=False)
         self.assertEqual(data["tickers"], ["AAA", "BBB", "CCC"])
+        pd.testing.assert_series_equal(data["benchmark"], bench)
         self.assertIn("momentum_20", data["fields"])
 
 
@@ -433,6 +436,145 @@ class ThrottleTest(DhanCase):
         with patch.object(ds, "DHAN_REFRESH_SECONDS", 0):
             ds._dhan_cached("intraday", "AAA", "2026-01-05", "2026-01-18", fetch)
         self.assertGreater(len(fake.calls), calls)
+
+
+class FakeYahoo:
+    """Stands in for yfinance: serves `series` (a close-price Series) between start and end, records calls."""
+
+    def __init__(self, series):
+        self.series, self.calls = series, []
+
+    def download(self, ticker, start, end, **kwargs):
+        self.calls.append((start, end))
+        part = self.series[(self.series.index >= start) & (self.series.index < end)]
+        return pd.DataFrame({"Open": part, "High": part, "Low": part, "Close": part, "Volume": 1000.0})
+
+
+class YahooCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.dict(ds.CONFIG, {"cache_dir": self.tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.days = pd.bdate_range("2026-01-05", "2026-02-27")
+        self.series = pd.Series(np.linspace(100, 120, len(self.days)), self.days)
+        self.path = ds._cache_path(ds.to_yf_ticker("AAA"))
+        old = self.series[:"2026-02-13"]                                   # cache stops two weeks short
+        pd.DataFrame({"open": old, "high": old, "low": old, "close": old, "volume": 1000.0}).rename_axis("date").to_parquet(self.path)
+        os.utime(self.path, (1, 1))                                       # stale: due for a refresh
+
+    def fetch(self, fake, start="2026-01-05", end="2026-02-27"):
+        with patch.object(ds, "yf", fake):
+            return ds.fetch_ohlcv_single("AAA", start, end)
+
+    def test_only_the_missing_tail_is_downloaded_and_merged(self):
+        fake = FakeYahoo(self.series)
+        out = self.fetch(fake)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][0], "2026-02-06")                   # last cached day minus a week, not 2026-01-05
+        self.assertEqual(out.index.max(), pd.Timestamp("2026-02-27"))
+        self.assertEqual(len(out), len(self.days))
+        self.assertTrue(out.index.is_unique)
+        self.assertEqual(len(pd.read_parquet(self.path)), len(self.days))   # cache holds the merged series
+
+    def test_changed_adjustment_forces_a_full_redownload(self):
+        fake = FakeYahoo(self.series * 0.5)                                # a split/dividend rewrote history
+        out = self.fetch(fake)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[1][0], "2026-01-05")
+        self.assertAlmostEqual(out["close"].iloc[0], 50.0)                 # nothing stitched from the old scale
+
+    def test_cache_checked_within_the_hour_makes_no_request(self):
+        os.utime(self.path)                                               # fresh
+        fake = FakeYahoo(self.series)
+        out = self.fetch(fake)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(out.index.max(), pd.Timestamp("2026-02-13"))
+
+    def test_nothing_newer_available_keeps_cache_and_postpones_the_next_check(self):
+        fake = FakeYahoo(self.series[:"2026-02-13"])
+        self.fetch(fake)
+        self.assertEqual(len(fake.calls), 1)
+        self.fetch(fake)
+        self.assertEqual(len(fake.calls), 1)                              # mtime was refreshed
+
+
+class HistoryTest(unittest.TestCase):
+    def test_window_rolls_with_the_date_it_is_asked_for(self):
+        self.assertEqual(ds.history_window("2026-12-05"), ("2016-12-05", "2026-12-05"))
+        self.assertEqual(ds.history_window("2027-01-04"), ("2017-01-04", "2027-01-04"))
+        start, end = ds.history_window()
+        self.assertEqual(end, pd.Timestamp.today().strftime("%Y-%m-%d"))
+
+    def test_report_flags_gaps_and_symbols_without_data(self):
+        ohlcv = make_ohlcv(days=30, tickers=("AAA", "BBB", "CCC", "DDD"))
+        close = ohlcv["close"].copy()
+        close.iloc[10:13, 1] = np.nan          # BBB misses three sessions mid-history
+        close["CCC"] = np.nan                  # CCC has nothing
+        close.iloc[:5, 3] = np.nan             # DDD starts late: not a gap
+        report = ds.history_report({"close": close}, {}, "2026-01-05", str(close.index[-1].date()))
+        self.assertEqual(report["symbols_with_gaps"], {"BBB": 3})
+        self.assertEqual(report["symbols_without_data"], ["CCC"])
+        self.assertTrue(report["current"])
+        self.assertEqual((report["first"], report["last"]), (str(close.index[0].date()), str(close.index[-1].date())))
+
+    def test_report_says_when_history_is_not_current(self):
+        close = make_ohlcv(days=30)["close"]
+        report = ds.history_report({"close": close}, {}, "2026-01-05", str((close.index[-1] + pd.Timedelta(days=20)).date()))
+        self.assertFalse(report["current"])
+
+    def test_refresh_history_uses_the_rolling_window_and_reports(self):
+        ohlcv = make_ohlcv(days=30)
+        with patch.object(ds, "get_universe_tickers", return_value=["AAA", "BBB", "CCC"]), \
+             patch.object(ds, "get_ohlcv", return_value=ohlcv) as get, \
+             patch.object(ds, "fetch_benchmark", return_value=None), \
+             patch.dict(os.environ, {"DHAN_CLIENT_ID": "", "DHAN_ACCESS_TOKEN": ""}), patch.dict(ds._DHAN_OVERRIDE, clear=True):
+            report = ds.refresh_history("NIFTY50")
+        self.assertEqual(get.call_args.args[1:3], ds.history_window())
+        self.assertIsNone(report["dhan"])
+        self.assertEqual(report["symbols"], 3)
+
+
+class SingleSourceTest(unittest.TestCase):
+    def test_field_helpers_are_the_catalog_and_the_assistant_uses_them(self):
+        catalog = ds.field_catalog()
+        self.assertEqual(ds.field_names(), catalog["native"] + catalog["engineered"])
+        self.assertEqual(list(ds.field_docs()), ds.field_names())
+        self.assertTrue(all(ds.field_docs().values()))                     # every field has a description for Gemini
+        self.assertIs(assistant.field_docs, ds.field_docs)
+        self.assertIs(assistant.field_names, ds.field_names)
+
+    def test_market_info_names_dhan_only_when_configured(self):
+        with patch.dict(os.environ, {"DHAN_CLIENT_ID": "", "DHAN_ACCESS_TOKEN": ""}), patch.dict(ds._DHAN_OVERRIDE, clear=True):
+            self.assertEqual(ds.market_info("NIFTY50")["source"], "Yahoo Finance")
+        with patch.dict(os.environ, {"DHAN_CLIENT_ID": "c", "DHAN_ACCESS_TOKEN": "t"}):
+            self.assertEqual(ds.market_info("NIFTY50")["source"], "Dhan + Yahoo Finance")
+
+    def test_only_the_data_layer_talks_to_providers(self):
+        import pathlib
+        backend = pathlib.Path(ds.__file__).parent
+        for name in ("alpha_engine.py", "app.py", "runs.py", "assistant.py", "assistant_jobs.py", "results.py",
+                     "market_policy.py", "gemini_provider.py"):
+            text = (backend / name).read_text()
+            for forbidden in ("import yfinance", "yf.download", "api.dhan.co", "read_parquet", "data_cache"):
+                self.assertNotIn(forbidden, text, f"{name} reaches into a data provider: {forbidden}")
+
+
+class AppEndpointTest(unittest.TestCase):
+    def test_health_and_meta_come_from_the_data_layer(self):
+        os.environ.setdefault("BACKTEST_STORAGE_DIR", tempfile.mkdtemp())
+        import app as web
+        client = web.app.test_client()
+        with patch.dict(os.environ, {"DHAN_CLIENT_ID": "c", "DHAN_ACCESS_TOKEN": "t"}):
+            health, meta = client.get("/api/health").get_json(), client.get("/api/meta").get_json()
+        self.assertTrue(health["dhan_configured"])
+        self.assertEqual(health["market"]["source"], "Dhan + Yahoo Finance")
+        self.assertIn("vwap", meta["fields"]["native"])
+        self.assertIn("fut_basis", meta["fields"]["engineered"])
+        with patch.dict(os.environ, {"DHAN_CLIENT_ID": "", "DHAN_ACCESS_TOKEN": ""}), patch.dict(ds._DHAN_OVERRIDE, clear=True):
+            plain = client.get("/api/meta").get_json()
+        self.assertEqual(plain["fields"]["native"], ds.NATIVE_FIELDS)
 
 
 if __name__ == "__main__":
