@@ -79,6 +79,7 @@ def adapt_result(envelope, elapsed, config):
         warnings.append(f"Market data was available for {meta['data_assets']} of {meta['requested_assets']} requested symbols.")
     if not r.get("benchmark", {}).get("available"):
         warnings.append("Benchmark data was unavailable for this run.")
+    warnings.extend(meta.get("data_notices") or [])
     return {
       "experiment_id": envelope.get("experiment_id"), "status": "success", "elapsed_s": round(elapsed, 3),
       "data_mode": config["data_mode"],

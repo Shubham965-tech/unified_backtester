@@ -11,25 +11,15 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-try:
-    import yfinance as yf
-except ImportError:
-    # Allows offline/synthetic regression tests to run in minimal environments.
-    # Live data requests fail fast with an actionable dependency message.
-    yf = None
 from scipy import stats
 
 warnings.filterwarnings("ignore")
 pd.set_option("display.width", 160)
 
-CONFIG = {
-    "start_date": "2018-01-01",
-    "end_date": datetime.today().strftime("%Y-%m-%d"),
-    "cache_dir": str(Path(__file__).resolve().parent / "data_cache"),
-    "universe_dir": str(Path(__file__).resolve().parent / "universes"),
-    "external_scores_dir": str(Path(__file__).resolve().parent / "external_scores"),
-    "default_universe": "NIFTY50",
+from data_source import CONFIG, EXTERNAL_FIELD_METADATA, data_notices, data_version, field_catalog, get_data
 
+# Tester-owned settings live on the same CONFIG dict the data layer reads.
+CONFIG.update({
     # --- execution / timing (Section 3) ---
     "execution": {
         "execution_lag_bars": 1,     # bars between signal being known and it being tradeable. 0 = same-bar (optimistic).
@@ -45,392 +35,7 @@ CONFIG = {
     "slippage_bps": 5.0,
 
     "overfitting_warning_threshold": 20,  # experiments logged before ExperimentTracker warns
-}
-
-BENCHMARK_TICKERS = {
-    "NIFTY50": "^NSEI",
-    "NIFTY100": "^CNX100",
-    "TOP250": "^NSEI",   # no direct broad index proxy fetched by default — documented limitation, see Section Z
-    "TOP500": "^NSEI",
-}
-
-os.makedirs(CONFIG["cache_dir"], exist_ok=True)
-os.makedirs(CONFIG["universe_dir"], exist_ok=True)
-os.makedirs(CONFIG["external_scores_dir"], exist_ok=True)
-
-_DATA_VERSION = 0
-def bump_data_version():
-    """Call after any data refresh so the expression cache invalidates."""
-    global _DATA_VERSION
-    _DATA_VERSION += 1
-    return _DATA_VERSION
-
-CONFIG
-
-
-# --- Exported from notebook cell 5 ---
-
-
-def to_yf_ticker(ticker: str) -> str:
-    t = ticker.strip().upper()
-    if not t.endswith(".NS") and not t.endswith(".BO") and not t.startswith("^"):
-        t = t + ".NS"
-    return t
-
-
-def _cache_path(ticker: str) -> str:
-    safe = ticker.replace("/", "_").replace("^", "IDX_")
-    return os.path.join(CONFIG["cache_dir"], f"{safe}.parquet")
-
-
-def fetch_ohlcv_single(ticker: str, start: str, end: str, force_refresh: bool = False) -> pd.DataFrame:
-    if yf is None:
-        raise RuntimeError("Live OHLCV fetching requires yfinance. Install dependencies from requirements.txt.")
-    if not (importlib.util.find_spec("pyarrow") or importlib.util.find_spec("fastparquet")):
-        raise RuntimeError("OHLCV parquet caching requires pyarrow or fastparquet. Install dependencies from requirements.txt.")
-    yf_ticker = to_yf_ticker(ticker)
-    path = _cache_path(yf_ticker)
-
-    if os.path.exists(path) and not force_refresh:
-        cached = pd.read_parquet(path)
-        cached.index = pd.to_datetime(cached.index)
-        need_start = pd.offsets.BDay().rollforward(pd.Timestamp(start).normalize())
-        need_end = pd.Timestamp(end)
-        if cached.index.min() <= need_start and cached.index.max() >= pd.offsets.BDay().rollback(need_end.normalize()):
-            return cached.loc[start:end]
-
-    exclusive_end = (pd.Timestamp(end).normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    raw = yf.download(yf_ticker, start=pd.Timestamp(start).strftime("%Y-%m-%d"),
-                      end=exclusive_end, progress=False, auto_adjust=True, timeout=10)
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
-
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw.columns = raw.columns.get_level_values(0)
-    raw = raw.rename(columns={"Open": "open", "High": "high", "Low": "low",
-                               "Close": "close", "Volume": "volume"})
-    raw = raw[["open", "high", "low", "close", "volume"]]
-    raw.index.name = "date"
-    raw.to_parquet(path)
-    return raw.loc[start:end]
-
-
-def get_ohlcv(tickers, start: str = None, end: str = None, force_refresh: bool = False, progress=None) -> dict:
-    start = start or CONFIG["start_date"]
-    end = end or CONFIG["end_date"]
-
-    per_ticker = {}
-    tickers = list(tickers)
-    for index, t in enumerate(tickers):
-        if progress:
-            progress(f"Loading market data ({index + 1}/{len(tickers)})")
-        try:
-            df = fetch_ohlcv_single(t, start, end, force_refresh=force_refresh)
-            if not df.empty:
-                per_ticker[t] = df
-        except Exception as e:
-            print(f"[get_ohlcv] failed for {t}: {e}")
-
-    if not per_ticker:
-        raise RuntimeError("No data fetched for any ticker in the requested universe.")
-
-    fields = {}
-    for col in ["open", "high", "low", "close", "volume"]:
-        wide = pd.DataFrame({t: df[col] for t, df in per_ticker.items()}).sort_index()
-        fields[col] = wide
-    if force_refresh:
-        bump_data_version()
-    return fields
-
-
-def fetch_benchmark(universe_name: str, dates: pd.DatetimeIndex) -> pd.Series:
-    """Real index level (not a synthetic equal-weight proxy) via the mapped
-    ^NSEI / ^CNX100 yfinance ticker, reindexed to the working date grid."""
-    ticker = BENCHMARK_TICKERS.get(universe_name.upper())
-    if ticker is None:
-        return None
-    df = fetch_ohlcv_single(ticker, str(dates.min().date()), str(dates.max().date()))
-    if df.empty:
-        return None
-    return df["close"].reindex(dates)
-
-
-# --- Exported from notebook cell 7 ---
-
-
-_FALLBACK_NIFTY50 = [
-    "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "HINDUNILVR", "ITC",
-    "SBIN", "BHARTIARTL", "KOTAKBANK", "LT", "AXISBANK", "BAJFINANCE",
-    "ASIANPAINT", "MARUTI", "SUNPHARMA", "TITAN", "ULTRACEMCO", "NESTLEIND",
-    "WIPRO", "ONGC", "NTPC", "POWERGRID", "M&M", "TATAMOTORS", "TATASTEEL",
-    "ADANIENT", "ADANIPORTS", "COALINDIA", "BAJAJFINSV", "HCLTECH",
-    "INDUSINDBK", "GRASIM", "JSWSTEEL", "TECHM", "DRREDDY", "CIPLA",
-    "EICHERMOT", "BRITANNIA", "DIVISLAB", "HEROMOTOCO", "BPCL", "SBILIFE",
-    "HDFCLIFE", "APOLLOHOSP", "TATACONSUM", "UPL", "SHREECEM", "BAJAJ-AUTO",
-    "HINDALCO",
-]
-
-
-def _load_universe_csv(name: str, required: bool = False, fallback=None) -> list:
-    """Loads a universe constituents CSV. If `required` is True, a missing
-    file raises FileNotFoundError with an explicit message rather than
-    silently substituting a smaller or different universe (Section 6 of the
-    hardening pass) — this is the path used for NIFTY100 and the
-    TOP250/TOP500 base pool. If `fallback` is given instead (NIFTY50 only),
-    a missing file falls back to a bundled, explicitly-marked-as-not-current
-    list, with a printed warning."""
-    path = os.path.join(CONFIG["universe_dir"], f"{name.lower()}.csv")
-    if os.path.exists(path):
-        df = pd.read_csv(path)
-        col = "ticker" if "ticker" in df.columns else df.columns[0]
-        return sorted(df[col].dropna().astype(str).str.upper().unique().tolist())
-    if required:
-        raise FileNotFoundError(
-            f"{name.upper()} requires a real constituents file at {path} (one 'ticker' column, "
-            f"one ticker per row). This universe does NOT fall back to a smaller or different "
-            f"universe when the file is missing — that would silently misrepresent what was "
-            f"actually backtested. Add the file and retry."
-        )
-    if fallback is not None:
-        print(f"[universe] {path} not found — using bundled fallback list for {name} "
-              f"(NOT guaranteed current; drop a real {name.lower()}.csv into {CONFIG['universe_dir']}).")
-        return fallback
-    raise FileNotFoundError(f"Universe file not found: {path}")
-
-
-def load_static_universe(name: str) -> list:
-    name = name.upper()
-    if name == "NIFTY50":
-        return _load_universe_csv("nifty50", fallback=_FALLBACK_NIFTY50)
-    if name == "NIFTY100":
-        # No fallback: NIFTY100 must never silently become NIFTY50 or any
-        # other list. A missing nifty100.csv is a hard error (Section 6.1).
-        return _load_universe_csv("nifty100", required=True)
-    raise ValueError(f"Unknown static universe: {name}")
-
-
-def _base_pool_for_ranked_universe() -> list:
-    # No fallback to NIFTY100: TOP250/TOP500 must never silently rank a
-    # smaller pool and claim to be TOP250/TOP500 (Section 6.2). A missing
-    # nifty500.csv is a hard error.
-    return _load_universe_csv("nifty500", required=True)
-
-
-def build_ranked_universe_mask(close: pd.DataFrame, market_cap: pd.DataFrame, top_n: int,
-                                rebalance: str = "M") -> pd.DataFrame:
-    dates = close.index
-    rebal_dates = sorted(pd.Series(dates, index=dates).resample(rebalance).last().dropna().values)
-    mask = pd.DataFrame(False, index=dates, columns=close.columns)
-
-    membership = None
-    next_rebal_idx = 0
-    for d in dates:
-        if next_rebal_idx < len(rebal_dates) and d >= rebal_dates[next_rebal_idx]:
-            asof = rebal_dates[next_rebal_idx]
-            if asof in market_cap.index:
-                row = market_cap.loc[asof].dropna()
-                membership = set(row.sort_values(ascending=False).head(top_n).index)
-            next_rebal_idx += 1
-        if membership:
-            cols = [c for c in mask.columns if c in membership]
-            mask.loc[d, cols] = True
-    return mask
-
-
-def build_static_universe_mask(close: pd.DataFrame, tickers: list) -> pd.DataFrame:
-    cols = [c for c in close.columns if c in set(tickers)]
-    mask = pd.DataFrame(False, index=close.index, columns=close.columns)
-    mask[cols] = close[cols].notna()
-    return mask
-
-
-def get_universe_tickers(name: str) -> list:
-    name = name.upper()
-    if name in ("NIFTY50", "NIFTY100"):
-        return load_static_universe(name)
-    if name in ("TOP250", "TOP500"):
-        return _base_pool_for_ranked_universe()
-    raise ValueError(f"Unknown universe: {name}. Expected one of NIFTY50, NIFTY100, TOP250, TOP500.")
-
-
-def get_universe(name: str, close: pd.DataFrame, market_cap: pd.DataFrame = None,
-                  rebalance: str = "M") -> tuple:
-    """Returns (mask, metadata).
-
-    Metadata distinguishes three DIFFERENT concepts that are easy to
-    conflate (Section 6.3 of the hardening pass):
-      1. historical re-ranking   -- membership is recomputed at each
-         rebalance rather than frozen to today's list (TOP250/TOP500 do
-         this; NIFTY50/NIFTY100 do not)
-      2. point-in-time constituents -- membership AND the data used to rank
-         it (e.g. market cap) are both genuinely as-of-that-date. This
-         notebook does NOT achieve this for TOP250/TOP500: market cap is
-         historical close x CURRENT shares outstanding, not historical
-         market cap, so point_in_time is False even though re-ranking
-         happens.
-      3. survivorship-free -- the candidate pool itself includes securities
-         that have since been delisted. This notebook never achieves this:
-         yfinance only exposes currently-listed tickers, so
-         survivorship_bias_risk is True for every universe here.
-    """
-    name = name.upper()
-    if name in ("NIFTY50", "NIFTY100"):
-        mask = build_static_universe_mask(close, load_static_universe(name))
-        meta = {
-            "name": name, "construction_method": "fallback/static/current-list membership (not re-ranked)",
-            "rebalance_frequency": "N/A (static list)",
-            "point_in_time": False,
-            "survivorship_bias_risk": True,
-            "notes": "Static list applies uniformly across the whole date range. Whether loaded from "
-                     "a provided CSV or the bundled fallback, it reflects a SINGLE snapshot of "
-                     "membership (typically 'current'), not genuine historical point-in-time "
-                     "membership -- historical index changes before/after that snapshot are not "
-                     "represented. Supply a truly historical constituents-over-time file to fix this "
-                     "(this notebook's simple one-CSV-per-universe format doesn't support that).",
-        }
-        return mask, meta
-    if name in ("TOP250", "TOP500"):
-        top_n = 250 if name == "TOP250" else 500
-        if market_cap is None:
-            raise ValueError(f"{name} requires a market_cap matrix — build one via "
-                              f"build_market_cap_matrix() first.")
-        mask = build_ranked_universe_mask(close, market_cap, top_n, rebalance)
-        meta = {
-            "name": name,
-            "construction_method": f"top {top_n} by market cap (historical close x CURRENT shares "
-                                    f"outstanding), re-ranked {rebalance}",
-            "rebalance_frequency": rebalance,
-            "point_in_time": False,  # historical re-ranking != point-in-time market cap (see docstring)
-            "survivorship_bias_risk": True,
-            "notes": "Historical re-ranking: YES -- membership is recomputed at each rebalance from "
-                     "that date's own market cap, not frozen to today's top-N. Point-in-time: NO -- "
-                     "the market cap used is historical CLOSE multiplied by CURRENTLY retrieved shares "
-                     "outstanding (yfinance has no historical share-count history), so a stock's "
-                     "ranking in 2019 can be distorted by a 2024 share count (buybacks, splits, "
-                     "issuance). Survivorship-free: NO -- the candidate pool only contains tickers "
-                     "yfinance still lists today, so anything delisted during the backtest window is "
-                     "absent from the pool in every period, not just at the end.",
-        }
-        return mask, meta
-    raise ValueError(f"Unknown universe: {name}")
-
-
-def get_universe_mask(name: str, close: pd.DataFrame, market_cap: pd.DataFrame = None) -> pd.DataFrame:
-    """Backward-compatible wrapper around get_universe() -- kept from v1's interface."""
-    mask, _ = get_universe(name, close, market_cap)
-    return mask
-
-
-def fetch_shares_outstanding(tickers) -> dict:
-    out = {}
-    for t in tickers:
-        try:
-            info = yf.Ticker(to_yf_ticker(t)).fast_info
-            shares = getattr(info, "shares", None) or info.get("shares", None)
-            if shares:
-                out[t] = shares
-        except Exception as e:
-            print(f"[shares_outstanding] failed for {t}: {e}")
-    return out
-
-
-def build_market_cap_matrix(close: pd.DataFrame, shares_outstanding: dict) -> pd.DataFrame:
-    cols = [c for c in close.columns if c in shares_outstanding]
-    return close[cols].mul(pd.Series(shares_outstanding)[cols], axis=1)
-
-
-# --- Exported from notebook cell 9 ---
-
-
-EXTERNAL_FIELD_METADATA = {}
-
-def load_external_score(csv_path: str, field_name: str, dates: pd.DatetimeIndex,
-                         tickers: list) -> tuple:
-    """Returns (wide_dataframe, metadata_dict). Validates the CSV schema
-    explicitly rather than trusting it silently. Column rules:
-      - 'ticker' and 'value' are always required.
-      - a date column is required: 'available_date' if present (preferred --
-        the date the score becomes tradable/known), else 'date' (treated as
-        already being the tradable/known date). If BOTH 'event_date' and
-        'available_date' are present, 'available_date' is used for
-        alignment -- 'event_date' is informational only and is never used to
-        place the score in time."""
-    raw = pd.read_csv(csv_path)
-
-    if "ticker" not in raw.columns:
-        raise ValueError(f"External score file {csv_path} is missing a required 'ticker' column.")
-    if "value" not in raw.columns:
-        raise ValueError(f"External score file {csv_path} is missing a required 'value' column.")
-
-    if "available_date" in raw.columns:
-        date_col = "available_date"
-    elif "date" in raw.columns:
-        date_col = "date"
-    else:
-        raise ValueError(f"External score file {csv_path} must have a 'date' or 'available_date' "
-                          f"column (an 'event_date' column alone is not enough -- it doesn't say "
-                          f"when the score was actually knowable).")
-
-    if raw["ticker"].isna().any():
-        raise ValueError(f"External score file {csv_path} contains empty/missing ticker values.")
-    raw["ticker"] = raw["ticker"].astype(str).str.strip().str.upper()
-    if (raw["ticker"] == "").any():
-        raise ValueError(f"External score file {csv_path} contains empty ticker values.")
-
-    try:
-        raw[date_col] = pd.to_datetime(raw[date_col])
-    except Exception as e:
-        raise ValueError(f"External score file {csv_path}: could not parse '{date_col}' as dates: {e}")
-    if raw[date_col].isna().any():
-        raise ValueError(f"External score file {csv_path}: some '{date_col}' values failed to parse.")
-
-    if not pd.api.types.is_numeric_dtype(raw["value"]):
-        coerced = pd.to_numeric(raw["value"], errors="coerce")
-        if coerced.isna().all():
-            raise ValueError(f"External score file {csv_path}: 'value' column is not numeric.")
-        n_bad = coerced.isna().sum() - raw["value"].isna().sum()
-        if n_bad > 0:
-            print(f"[external_scores] {csv_path}: {n_bad} 'value' entries were non-numeric and became NaN.")
-        raw["value"] = coerced
-
-    n_dupes = int(raw.duplicated(subset=["ticker", date_col]).sum())
-    if n_dupes:
-        print(f"[external_scores] {csv_path}: {n_dupes} duplicate ticker/{date_col} rows found -- "
-              f"keeping the last occurrence (deterministic).")
-
-    wide = raw.pivot_table(index=date_col, columns="ticker", values="value", aggfunc="last")
-    wide = wide.reindex(index=dates, columns=tickers)
-
-    meta = {
-        "source_file": os.path.basename(csv_path),
-        "availability_column": date_col,
-        "used_event_date_for_alignment": False,  # always False by construction -- see docstring
-        "date_range": (str(raw[date_col].min().date()), str(raw[date_col].max().date())) if len(raw) else None,
-        "n_rows": int(len(raw)), "n_duplicate_rows": n_dupes,
-    }
-    return wide, meta
-
-
-def register_external_scores(fields: dict, dates: pd.DatetimeIndex, tickers: list,
-                              scores_dir: str = None) -> dict:
-    scores_dir = scores_dir or CONFIG["external_scores_dir"]
-    if not os.path.isdir(scores_dir):
-        return fields
-    for fname in os.listdir(scores_dir):
-        if not fname.endswith(".csv"):
-            continue
-        field_name = os.path.splitext(fname)[0]
-        try:
-            wide, meta = load_external_score(os.path.join(scores_dir, fname), field_name, dates, tickers)
-            fields[field_name] = wide
-            EXTERNAL_FIELD_METADATA[field_name] = meta
-            print(f"[external_scores] registered field '{field_name}' from {fname} "
-                  f"(aligned on '{meta['availability_column']}')")
-        except Exception as e:
-            print(f"[external_scores] failed to load {fname}: {e}")
-    if fields:
-        bump_data_version()
-    return fields
+})
 
 
 # --- Exported from notebook cell 11 ---
@@ -438,52 +43,6 @@ def register_external_scores(fields: dict, dates: pd.DatetimeIndex, tickers: lis
 
 def _rolling_apply_lastval(df: pd.DataFrame, window: int, func) -> pd.DataFrame:
     return df.apply(lambda col: col.rolling(window).apply(func, raw=True), axis=0)
-
-
-def rsi(close, window):
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / window, min_periods=window, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / window, min_periods=window, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
-
-
-def atr(high, low, close, window):
-    prev_close = close.shift(1)
-    tr = pd.concat([
-        (high - low).stack(), (high - prev_close).abs().stack(), (low - prev_close).abs().stack(),
-    ], axis=1).max(axis=1).unstack()
-    return tr.rolling(window).mean()
-
-
-def macd(close, fast=12, slow=26, signal=9):
-    ema_fast = close.ewm(span=fast, adjust=False).mean()
-    ema_slow = close.ewm(span=slow, adjust=False).mean()
-    macd_line = ema_fast - ema_slow
-    signal_line = macd_line.ewm(span=signal, adjust=False).mean()
-    return macd_line - signal_line
-
-
-def compute_features(ohlcv: dict) -> dict:
-    close, high, low, volume = ohlcv["close"], ohlcv["high"], ohlcv["low"], ohlcv["volume"]
-    f = {}
-    for w in (5, 20, 60):
-        f[f"momentum_{w}"] = close / close.shift(w) - 1
-    for w in (5, 20, 60):
-        f[f"volatility_{w}"] = close.pct_change().rolling(w).std()
-    f["rsi_7"] = rsi(close, 7)
-    f["rsi_14"] = rsi(close, 14)
-    f["atr_14"] = atr(high, low, close, 14)
-    for w in (20, 50, 200):
-        f[f"sma_{w}"] = close.rolling(w).mean()
-    for w in (9, 20, 50):
-        f[f"ema_{w}"] = close.ewm(span=w, adjust=False).mean()
-    f["macd"] = macd(close)
-    for w in (20, 60):
-        f[f"volume_ratio_{w}"] = volume / volume.rolling(w).mean()
-    return f
 
 
 # --- Exported from notebook cell 13 ---
@@ -774,10 +333,34 @@ def op_group_backfill(x, d, std=4.0, group_map=None):
 
 # ---------- Logical / conditional ----------
 
-def op_and(x, y): return x.astype(bool) & y.astype(bool)
-def op_or(x, y): return x.astype(bool) | y.astype(bool)
-def op_not(x): return ~x.astype(bool)
-def op_if_else(cond, x, y): return x.where(cond.astype(bool), y)
+def _frames(*args):
+    """Broadcast scalar arguments (1, -1, 0.5, True) to the shape of the first
+    DataFrame argument so logical operators accept literals as well as fields."""
+    like = next((a for a in args if isinstance(a, pd.DataFrame)), None)
+    if like is None:
+        raise AlphaExpressionError("This operator needs at least one field argument, not only constants.")
+    return tuple(a if isinstance(a, pd.DataFrame)
+                 else pd.DataFrame(a, index=like.index, columns=like.columns) for a in args)
+
+def _truth(df):
+    # NaN is "unknown", not True: astype(bool) alone would turn NaN into True.
+    return df.fillna(False).astype(bool)
+
+def op_and(x, y):
+    x, y = _frames(x, y)
+    return _truth(x) & _truth(y)
+
+def op_or(x, y):
+    x, y = _frames(x, y)
+    return _truth(x) | _truth(y)
+
+def op_not(x):
+    (x,) = _frames(x)
+    return ~_truth(x)
+
+def op_if_else(cond, x, y):
+    cond, x, y = _frames(cond, x, y)
+    return x.where(_truth(cond), y)
 def op_gt(x, y): return x > y
 def op_lt(x, y): return x < y
 def op_ge(x, y): return x >= y
@@ -800,6 +383,7 @@ def op_trade_when(trigger, x, exit_cond):
     an explicit forward loop rather than a vectorized transform, because a
     vectorized approximation would not correctly capture the "hold until
     exit" persistence Section 14 requires."""
+    trigger, x, exit_cond = _frames(trigger, x, exit_cond)
     out = pd.DataFrame(np.nan, index=x.index, columns=x.columns)
     held = pd.Series(np.nan, index=x.columns)
     active = pd.Series(False, index=x.columns)
@@ -927,7 +511,9 @@ def _eval_node(node, namespace, cache, cache_ctx):
         kwargs = {kw.arg: _eval_node(kw.value, namespace, cache, cache_ctx) for kw in node.keywords}
         try:
             result = fn(*args, **kwargs)
-        except TypeError as e:
+        except (TypeError, AttributeError, ValueError) as e:
+            # e.g. a constant passed where an operator needs a field; report it
+            # as an expression error instead of leaking a raw pandas exception.
             raise AlphaExpressionError(f"Bad arguments to operator '{fname}': {e}")
         cache[node_key] = result
         return result
@@ -1795,28 +1381,14 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
 
     if progress:
         progress("Preparing market data")
-    tickers = (list(ohlcv["close"].columns) if ohlcv is not None and universe_mask_and_meta is not None
-               else get_universe_tickers(universe))
-    if ohlcv is None:
-        warmup = min(pd.Timestamp(CONFIG["start_date"]), pd.Timestamp(start) - pd.Timedelta(days=365))
-        ohlcv = get_ohlcv(tickers, start=str(warmup.date()), end=end, progress=progress)
+    data = get_data(universe, start, end, ohlcv=ohlcv, fields=fields, universe_mask_and_meta=universe_mask_and_meta,
+                    market_cap=market_cap, benchmark=benchmark_price, include_external_scores=include_external_scores,
+                    progress=progress)
+    tickers, ohlcv, fields_full = data["tickers"], data["ohlcv"], data["fields"]
+    mask_full, universe_meta = data["mask"], data["universe_meta"]
     if progress:
         progress("Building signal")
     close_full = ohlcv["close"]
-
-    if universe_mask_and_meta is None:
-        mask_full, universe_meta = get_universe(universe, close_full, market_cap=market_cap)
-    else:
-        mask_full, universe_meta = universe_mask_and_meta
-
-    if fields is None:
-        features = compute_features(ohlcv)
-        fields_full = dict(features)
-        fields_full.update(ohlcv)
-        if include_external_scores:
-            fields_full = register_external_scores(fields_full, close_full.index, tickers)
-    else:
-        fields_full = fields
 
     alpha_full = evaluate_expression(expression, fields_full, mask_full, group_map)
     alpha_actionable_full = align_signal_to_execution(alpha_full, resolved_execution_lag)
@@ -1835,6 +1407,7 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
         "n_assets": int(mask.any(axis=0).sum()),
         "data_assets": int(close.notna().any(axis=0).sum()),
         "requested_assets": len(tickers),
+        "data_notices": data_notices(data["status"], expression, str(pd.Timestamp(start).date()), str(pd.Timestamp(end).date())),
     }
 
     if alpha_actionable.empty:
@@ -1877,9 +1450,8 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
     exposures = exposure_series(bt["weights"])
     qsummary = quantile_analysis(alpha_actionable, fwd_returns, n_buckets=10)
 
-    # Explicit benchmark injection supports deterministic/offline validation.
-    # Production calls omit it and use the configured benchmark data provider.
-    bench_price = fetch_benchmark(universe, close.index) if benchmark_price is None else benchmark_price.reindex(close.index)
+    # get_data returns the injected benchmark (deterministic/offline validation) or the configured one.
+    bench_price = data["benchmark"].reindex(close.index) if data["benchmark"] is not None else None
     bench = benchmark_analysis(bt["net_returns"], bench_price)
 
     fields_window = {k_: (v.loc[start:end] if isinstance(v, pd.DataFrame) else v) for k_, v in fields_full.items()}
@@ -1930,7 +1502,7 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
         drawdown_series=ddstats["drawdown_series"], exposures=exposures, quantile_summary=qsummary,
 
         metadata={
-            "run_at": str(datetime.now()), "data_version": _DATA_VERSION,
+            "run_at": str(datetime.now()), "data_version": data_version(),
             "pandas_version": pd.__version__, "numpy_version": np.__version__,
             "n_experiments_this_session": TRACKER.count() + 1,
             # which registered external fields the expression actually references,
@@ -2107,13 +1679,7 @@ def describe_interface() -> dict:
     supports (P2). Built live off the actual registries used at runtime, so
     it cannot describe an operator/universe/portfolio-type that doesn\'t
     really exist, or omit one that does."""
-    engineered_fields = ["momentum_5", "momentum_20", "momentum_60",
-                          "volatility_5", "volatility_20", "volatility_60",
-                          "rsi_7", "rsi_14", "atr_14",
-                          "sma_20", "sma_50", "sma_200",
-                          "ema_9", "ema_20", "ema_50", "macd",
-                          "volume_ratio_20", "volume_ratio_60"]
-    native_ohlcv_fields = ["open", "high", "low", "close", "volume"]
+    catalog = field_catalog()
     return {
         "operators": {
             "elementwise_and_timeseries": sorted(OPERATORS.keys()),
@@ -2122,8 +1688,11 @@ def describe_interface() -> dict:
             "verified_semantics": VERIFIED_OPERATOR_SEMANTICS,
         },
         "fields": {
-            "native_ohlcv": native_ohlcv_fields,
-            "engineered": engineered_fields,
+            # `native_ohlcv` also carries the raw Dhan fields and `engineered` the Dhan-derived ones
+            # (only when Dhan credentials are configured); app.py shows these two lists as-is.
+            "native_ohlcv": catalog["native"],
+            "engineered": catalog["engineered"],
+            "docs": catalog["docs"],
             "external": "any CSV dropped into CONFIG[\'external_scores_dir\'] is auto-registered under "
                         "its filename (minus .csv) as an additional field -- see format below.",
         },
