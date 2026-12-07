@@ -10,6 +10,7 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 import alpha_engine as engine
+import data_source
 import assistant
 from runs import ACTIVE, QueueFull, Runs
 from assistant_jobs import AssistantJobs, AssistantQueueFull
@@ -65,9 +66,10 @@ def assets(filename):
 
 @app.get("/api/health")
 def health():
-    return jsonify({"status": "ok", "engine": "alpha_engine", "yfinance_available": engine.yf is not None,
+    return jsonify({"status": "ok", "engine": "alpha_engine", "yfinance_available": data_source.yfinance_available(),
+                    "dhan_configured": data_source.dhan_enabled(),
                     "data_mode": DATA_MODE, "tracker_count": runs.list(0)["total"],
-                    "market": {"source": "Yahoo Finance", "universe": UNIVERSE},
+                    "market": data_source.market_info(UNIVERSE),
                     "assistant": {"enabled": assistant.enabled(), "framework": "LangChain",
                                   "provider": "Gemini", "model": MODEL, "analysis_model": ANALYSIS_MODEL,
                                   "max_prompt_chars": assistant.MAX_PROMPT_CHARS}})
@@ -76,13 +78,13 @@ def health():
 @app.get("/api/meta")
 def metadata():
     contract = engine.describe_interface()
-    fields = contract["fields"]
+    fields = data_source.field_catalog()
     return jsonify({"universes": [UNIVERSE], "universe_available": {UNIVERSE: True},
                     "universe_details": {UNIVERSE: "Current NIFTY 50 constituents applied across the backtest."},
-                    "market": {"source": "Yahoo Finance", "universe": UNIVERSE},
+                    "market": data_source.market_info(UNIVERSE),
                     "portfolio_types": contract["portfolio_types"], "weighting_schemes": contract["weighting_schemes"],
                     "execution_settings": contract["execution_settings"],
-                    "fields": {"native": fields["native_ohlcv"], "engineered": fields["engineered"]},
+                    "fields": {"native": fields["native"], "engineered": fields["engineered"]},
                     "operators": sorted(assistant.OPERATORS), "expression_syntax": contract["expression_syntax"]})
 
 

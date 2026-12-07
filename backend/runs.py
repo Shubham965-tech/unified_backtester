@@ -10,6 +10,7 @@ from time import perf_counter
 from uuid import uuid4
 
 import alpha_engine as engine
+import data_source
 from results import adapt_result
 from market_policy import DATA_MODE, UNIVERSE, is_live_nifty50
 
@@ -161,8 +162,7 @@ class Runs:
                 self.finish(run_id, result=adapt_result(envelope, perf_counter() - started, config))
             else:
                 error = envelope["error"]
-                for key in ("universe_dir", "external_scores_dir"):
-                    directory = engine.CONFIG[key]
+                for directory in data_source.data_dirs():
                     error["message"] = error["message"].replace(directory, "backend/" + directory.rsplit("/", 1)[-1])
                 self.finish(run_id, error=error)
         except Cancelled:
