@@ -15,6 +15,8 @@ On Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.p
 
 ## Run a strategy
 
+Set `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` in `backend/.env` or in the server environment before running a live backtest. The Dhan account needs access to the Historical Data API. Start or restart the backend after changing its environment.
+
 Use the **Strategy editor** to enter and validate a formula. The starter expression is `rank(momentum_20)`. Choose dates and portfolio settings, then select **Run backtest**. The first run fetches the requested market history and may take a minute. Charts appear when the run finishes. Find completed runs in **Run history**, compare up to four, or export their daily series and configuration from the dashboard.
 
 
@@ -30,13 +32,16 @@ npm run dev
 
 Vite proxies the API to port 3000. Set `VITE_PROXY_TARGET` for a custom backend port. Run `npm run build` to rebuild the bundled frontend.
 
-The queued API accepts `POST /api/runs`, `GET /api/runs/<id>`, and `POST /api/runs/<id>/cancel`. The synchronous `POST /api/backtest` remains available. Run snapshots live in `backend/storage/backtests.sqlite3` and market history is cached in `backend/data_cache/`. Set `BACKTEST_STORAGE_DIR` to relocate snapshots. The server uses a single local worker with room for eight outstanding jobs.
+The queued API accepts `POST /api/runs`, `GET /api/runs/<id>`, and `POST /api/runs/<id>/cancel`. The synchronous `POST /api/backtest` remains available. Use the queued API for long runs. Clients can send an `Idempotency-Key` to repeat a submission with the same settings and recover its original run ID.
+
+Run snapshots live in `backend/storage/backtests.sqlite3` and market history is cached in `backend/data_cache/`. Set `BACKTEST_STORAGE_DIR` to relocate snapshots. Processes using the same SQLite database share one active backtest and room for eight outstanding jobs. The worker renews its claim while a run is active. If it stops unexpectedly, the queue marks the interrupted run and continues with queued work.
 
 ### Data
 
 `backend/data_source.py` is the only module that talks to a data provider. The engine, API, queue and assistant all get prices, fields, the benchmark and the field list from it (`get_data`, `field_catalog`, `field_docs`, `market_info`).
 
-- **Rolling 10 years.** It serves the last 10 years up to today (`history_window()`); the window moves with the date. Yahoo Finance prices are topped up incrementally (only days after the cached last row are downloaded, and the whole series is re-downloaded if a split or dividend rewrote history). Run `python backend/data_source.py` daily to refresh every cache and print a coverage and gap report.
-- **Dhan (optional).** Set `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` in `backend/.env` to add intraday, futures, options and scrip-master fields. A 1-2 day lag is bridged silently; from 3 missing days price, volume and VWAP fields fall back to Yahoo Finance and the run shows a warning that names the fields and dates. Without a token, no Dhan fields are offered.
+- **Daily prices and benchmark.** Dhan supplies NSE equity candles and the NIFTY 50 index candles used by Strategy health. Runs use the prices Dhan publishes. Check the treatment of corporate actions when comparing results to older runs. The cache keeps Dhan data under `backend/data_cache/dhan/`, separate from any earlier provider's files. The first download takes longer than later runs, which update the cache incrementally.
+- **History refresh.** Run `python backend/data_source.py` to refresh the rolling 10-year history and print a coverage report. Cloud egress must allow `api.dhan.co` for historical data and `images.dhan.co` for the instrument master.
+- **Optional fields.** Intraday, futures, options and instrument metadata are fetched when a strategy uses them. `DHAN_DATASETS` can restrict the available groups. Gaps in optional fields remain missing and are reported for the periods the strategy uses.
 
 The uploaded notebook and product notes document the original engine and development history. This README describes the current web app.

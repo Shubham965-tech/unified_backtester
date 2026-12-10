@@ -5,7 +5,6 @@ return came from the market (beta) and how much from the strategy itself.
 """
 
 import logging
-import time
 
 import numpy as np
 import pandas as pd
@@ -34,11 +33,6 @@ RULES = {
     "leak_sharpe": 4.0,
 }
 
-MARKET_HISTORY_START = "2008-01-01"
-MARKET_TTL_SECONDS = 3600
-_market_cache = {}
-
-
 def _f(v):
     try:
         x = float(v)
@@ -53,21 +47,14 @@ def _num(v, scale=1.0, digits=4):
     return round(x, digits) if np.isfinite(x) else None
 
 
-def market_returns(universe, price_field="close"):
-    """Daily benchmark returns since 2008 (cached for an hour)."""
-    ticker = data_source.BENCHMARK_TICKERS.get(str(universe).upper(), "^NSEI")
-    cache_key = (ticker, price_field)
-    hit = _market_cache.get(cache_key)
-    if hit and time.time() - hit[0] < MARKET_TTL_SECONDS:
-        return hit[1]
-    end = data_source.history_window()[1]
-    df = data_source.fetch_ohlcv_single(ticker, MARKET_HISTORY_START, end)
+def market_returns(universe, price_field, *, start, end):
+    """Benchmark returns from Dhan's cached index candles."""
+    df = data_source.fetch_benchmark_ohlcv(universe, start, end)
     if df.empty:
-        raise RuntimeError(f"No benchmark data for {ticker}")
+        raise RuntimeError(f"No Dhan benchmark data for {universe}.")
     prices = df[price_field]
     series = prices.where(np.isfinite(prices) & prices.gt(0)).pct_change(fill_method=None).dropna()
     series.index = pd.to_datetime(series.index)
-    _market_cache[cache_key] = (time.time(), series)
     return series
 
 
@@ -224,7 +211,10 @@ def compute_health(net, ic_series, r, config):
     execution = r.get("execution_config") or {}
     price_field = execution.get("execution_price") or config.get("execution_price") or "close"
     try:
-        market = market_returns(config.get("universe"), price_field)
+        # Cover the return into the first scored period using the prior week's index price.
+        start = (years[0].index[0] - pd.Timedelta(days=7)).date().isoformat()
+        end = years[-1].index[-1].date().isoformat()
+        market = market_returns(config.get("universe"), price_field, start=start, end=end)
     except Exception as error:
         log.warning("Health: market data unavailable: %s", error)
         market = pd.Series(dtype=float, index=pd.DatetimeIndex([]))

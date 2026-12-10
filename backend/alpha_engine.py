@@ -910,7 +910,7 @@ def quantile_monotonicity(quantile_summary: pd.DataFrame) -> float:
 def benchmark_analysis(portfolio_returns: pd.Series, benchmark_price: pd.Series) -> dict:
     if benchmark_price is None or benchmark_price.dropna().empty:
         return {"available": False}
-    bench_returns = benchmark_price.pct_change().reindex(portfolio_returns.index)
+    bench_returns = benchmark_price.pct_change(fill_method=None).reindex(portfolio_returns.index)
     both = pd.concat([portfolio_returns, bench_returns], axis=1).dropna()
     both.columns = ["port", "bench"]
     if len(both) < 10:
@@ -1402,7 +1402,7 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
         progress("Preparing market data")
     data = get_data(universe, start, end, ohlcv=ohlcv, fields=fields, universe_mask_and_meta=universe_mask_and_meta,
                     market_cap=market_cap, benchmark=benchmark_price, include_external_scores=include_external_scores,
-                    progress=progress)
+                    progress=progress, expression=expression, benchmark_price_field=resolved_execution_price)
     tickers, ohlcv, fields_full = data["tickers"], data["ohlcv"], data["fields"]
     mask_full, universe_meta = data["mask"], data["universe_meta"]
     if progress:
@@ -1420,13 +1420,14 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
     execution_price_ = execution_price_full.loc[start:end]
     mask = mask_full.loc[start:end]
     close = close_full.loc[start:end]
+    notices = data_notices(data["status"], expression, str(pd.Timestamp(start).date()), str(pd.Timestamp(end).date()))
 
     universe_meta = {
         **universe_meta,
         "n_assets": int(mask.any(axis=0).sum()),
         "data_assets": int(close.notna().any(axis=0).sum()),
         "requested_assets": len(tickers),
-        "data_notices": data_notices(data["status"], expression, str(pd.Timestamp(start).date()), str(pd.Timestamp(end).date())),
+        "data_notices": notices,
     }
 
     if alpha_actionable.empty:
@@ -1440,6 +1441,8 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
     # legitimate "this strategy has ~0 Sharpe" result, which is a misleading
     # partial result, not an explicit failure. Fail loudly instead.
     if alpha_actionable.notna().sum().sum() == 0:
+        if notices:
+            raise ValueError("The strategy had no usable signal values. " + " ".join(notices))
         raise ValueError(
             f"Alpha expression '{expression}' produced no valid (non-NaN) values anywhere in "
             f"{start}..{end} for universe {universe} -- this almost always means insufficient "

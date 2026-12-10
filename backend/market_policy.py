@@ -10,9 +10,10 @@ def restrict_market(payload):
         raise ValueError("Send a JSON object.")
     config = dict(payload)
     mode = config.pop("data_mode", DATA_MODE)
+    config.pop("data_source", None)
     universe = config.get("universe", UNIVERSE)
     if mode != DATA_MODE:
-        raise ValueError("Yahoo Finance is the available data source.")
+        raise ValueError("Dhan is the available data source.")
     if not isinstance(universe, str) or universe.strip().upper() != UNIVERSE:
         raise ValueError("NIFTY 50 is the available universe.")
     config["universe"] = UNIVERSE

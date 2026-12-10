@@ -107,20 +107,22 @@ class HealthAccuracyTest(unittest.TestCase):
         execution = {"execution_config": {"execution_price": "open"}}
         with patch.object(health, "market_returns", return_value=self.market) as market_returns:
             report = health.compute_health(self.strategy, self.ic, {**self.metrics, **execution}, {"universe": "NIFTY50"})
-        market_returns.assert_called_once_with("NIFTY50", "open")
+        market_returns.assert_called_once_with(
+            "NIFTY50", "open", start="2021-12-27", end=self.dates[-1].date().isoformat(),
+        )
         self.assertEqual(report["verdict_code"], "GOOD_BUT_LUCKY")
         for year in report["yearly"]:
             self.assertEqual(year["beta"], 2)
             self.assertEqual(year["market_part"], year["return"])
             self.assertEqual(year["own_edge"], 0)
 
-    def test_market_return_cache_preserves_execution_price_and_gaps(self):
+    def test_market_returns_select_open_or_close_and_preserve_gaps(self):
         prices = pd.DataFrame({"open": [100, 110, np.nan, 90, 99], "close": [100, 120, 120, 120, 132]},
                               index=self.dates[:5])
-        with patch.dict(health._market_cache, clear=True), \
-             patch.object(health.data_source, "fetch_ohlcv_single", return_value=prices):
-            open_returns = health.market_returns("NIFTY50", "open")
-            close_returns = health.market_returns("NIFTY50")
+        dates = {"start": "2022-01-03", "end": "2022-01-07"}
+        with patch.object(health.data_source, "fetch_benchmark_ohlcv", return_value=prices):
+            open_returns = health.market_returns("NIFTY50", "open", **dates)
+            close_returns = health.market_returns("NIFTY50", "close", **dates)
         self.assertEqual(list(open_returns.index), [self.dates[1], self.dates[4]])
         self.assertAlmostEqual(open_returns.iloc[0], .1)
         self.assertAlmostEqual(close_returns.iloc[0], .2)

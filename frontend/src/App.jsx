@@ -44,7 +44,7 @@ function download(result, csv) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function Settings({ config, meta, update, busy, online, run, cancel, submit, error }) {
+function Settings({ config, meta, update, busy, online, dhanConfigured, run, cancel, submit, error }) {
   const select = (key, label, options) => <label>{label}<select value={config[key]} onChange={e => update(key, e.target.value)}>
     {options.map(([value, text, disabled]) => <option key={value} value={value} disabled={disabled}>{text}</option>)}
   </select></label>;
@@ -66,10 +66,11 @@ function Settings({ config, meta, update, busy, online, run, cancel, submit, err
         {["LONG_SHORT", "QUANTILE"].includes(config.portfolio) && input("n_buckets", "Quantile buckets", 2, 1, 500)}
         {["TOP_K", "BOTTOM_K", "TOP_BOTTOM"].includes(config.portfolio) && input("k", "Assets per leg", 1)}
       </div></details>
-      <button className="button primary" disabled={!online || busy}><Play size={16}/>{busy ? display(run?.status) || "Submitting…" : "Run backtest"}</button>
+      <button className="button primary" disabled={!online || !dhanConfigured || busy}><Play size={16}/>{busy ? display(run?.status) || "Submitting…" : "Run backtest"}</button>
       {active(run?.status) && <div className="run-progress"><span role="status">{displayText(run.stage || "Waiting for worker")}</span>
         {run.status !== "cancelling" && <button type="button" className="button secondary" onClick={() => cancel(run.id)}>Cancel</button>}</div>}
       {!online && <p className="muted">Connect the engine to submit a run.</p>}
+      {online && !dhanConfigured && <p className="notice">Configure Dhan credentials on the server to run backtests.</p>}
       <Alert>{error}</Alert>
     </form>
   </Panel>;
@@ -131,7 +132,7 @@ function RunList({ rows, open, selected, toggle }) {
 }
 
 function Diagnostics({ result }) {
-  const { config, summary, yearly } = result;
+  const { config, summary } = result;
   return <Panel title="Run diagnostics" description="Signal, coverage and execution assumptions">
     <div className="panel-body"><code>{config.expression}</code>
       <div className="diagnostics">
@@ -141,11 +142,6 @@ function Diagnostics({ result }) {
       </div>
       <p className="muted">{config.start} – {config.end} · {config.holding_period} bars · {config.transaction_cost_bps} bps fee · {config.slippage_bps} bps slippage</p>
       {displayNotes(result.warnings).map(warning => <p className="notice" key={warning}>{warning}</p>)}
-      <details><summary>Calendar-year performance</summary><div className="table-scroll"><table>
-        <thead><tr><th>Year</th><th>Net return</th><th>Sharpe</th><th>Max drawdown</th><th>Days</th></tr></thead>
-        <tbody>{yearly.map(row => <tr key={row.year}><td>{row.year}</td><td>{number(row.return, 1)}%</td>
-          <td>{number(row.sharpe)}</td><td>{number(row.maxDD, 1)}%</td><td>{row.days}</td></tr>)}</tbody>
-      </table></div></details>
     </div>
   </Panel>;
 }
@@ -154,6 +150,7 @@ export default function App() {
   const [page, setPage] = useState("lab");
   const [menu, setMenu] = useState(false);
   const [connected, setConnected] = useState("checking");
+  const [dhanConfigured, setDhanConfigured] = useState(false);
   const [assistantConfig, setAssistantConfig] = useState(null);
   const [meta, setMeta] = useState(null);
   const [examples, setExamples] = useState([starter]);
@@ -183,6 +180,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     const [health, contract, templates] = await Promise.allSettled([request("/health"), request("/meta"), request("/examples")]);
     setConnected(health.status === "fulfilled" ? "online" : "offline");
+    setDhanConfigured(health.value?.dhan_configured === true);
     setAssistantConfig(health.value?.assistant ?? null);
     if (contract.status === "fulfilled") setMeta(contract.value);
     if (templates.status === "fulfilled") setExamples(templates.value);
@@ -253,7 +251,7 @@ export default function App() {
     setDrafts(next); setDraftId(newId); setMessage("Draft saved in this browser");
   }
   async function submit() {
-    if (submittingRef.current || id || connected !== "online") return;
+    if (submittingRef.current || id || connected !== "online" || !dhanConfigured) return;
     setRunError("");
     if (!config.name.trim() || !config.expression.trim()) { setRunError("Enter a strategy name and expression."); return; }
     const payload = { ...config, ...market };
@@ -322,7 +320,8 @@ export default function App() {
         <Alert>{error}</Alert>
         {page === "lab" && <>
           {result && <>
-            <div className="result-toolbar"><div className="result-name"><i><Activity size={17}/></i><div><strong>{result.config.name}</strong><small>{result.config.start} – {result.config.end}</small></div></div>
+            <div className="result-toolbar"><div className="result-name"><i><Activity size={17}/></i><div><strong>{result.config.name}</strong>
+              <small>{result.config.start} – {result.config.end}{result.config.data_source && ` · ${result.config.data_source}`}</small></div></div>
               <div className="actions">
                 <button className="button secondary" onClick={() => download(result, true)}><ArrowDownToLine size={14}/>CSV</button>
                 <button className="button secondary" onClick={() => download(result, false)}><ArrowDownToLine size={14}/>JSON</button>
@@ -337,7 +336,7 @@ export default function App() {
                 <p>{active(run?.status) ? displayText(run.stage || "Waiting for the calculation to start.") : "Run a strategy to see returns, drawdown, and signal diagnostics."}</p>
               </div></Panel>}
               <Editor config={config} update={update} examples={examples} useTemplate={useTemplate} online={connected === "online"} saveDraft={saveDraft} editor={editor}/></div>
-            <div className="lab-side"><Settings config={config} meta={meta} update={update} busy={submitting || Boolean(id)} online={connected === "online"}
+            <div className="lab-side"><Settings config={config} meta={meta} update={update} busy={submitting || Boolean(id)} online={connected === "online"} dhanConfigured={dhanConfigured}
               run={run} cancel={cancel} submit={submit} error={runError}/>
               <Assistant enabled={assistantConfig?.enabled === true} maxPromptChars={assistantConfig?.max_prompt_chars}
                 result={result} useDraft={useTemplate}/></div>
