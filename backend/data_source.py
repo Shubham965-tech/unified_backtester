@@ -896,7 +896,7 @@ def get_ohlcv(tickers, start=None, end=None, force_refresh=False, progress=None)
         info = resolve_dhan_instruments(load_scrip_master(), tickers)
         for index, ticker in enumerate(tickers):
             if progress:
-                progress(f"Loading Dhan daily prices ({index + 1}/{len(tickers)})")
+                progress(f"Loading daily market prices ({index + 1}/{len(tickers)})")
             if ticker in info:
                 frame = _daily_candles(client, info[ticker]["equity_id"], "NSE_EQ", "EQUITY",
                                        start, end, force_refresh)
@@ -949,7 +949,6 @@ DHAN_RAW_FIELDS = {
         "rskew_5m": "Realized skewness of 5-minute returns within the day.",
     },
     "futures": {
-        "dhan_close": "Alias of the Dhan daily equity close used for futures basis.",
         "fut_close": "Current-month stock-future close.",
         "fut_volume": "Current-month stock-future volume.",
         "fut_oi": "Current-month stock-future open interest.",
@@ -991,9 +990,9 @@ DHAN_ENGINEERED = {
                     "Share of volume traded on up bars (buying-pressure proxy)."),
     "lot_notional": (("lot_size", "close"), lambda f: f["lot_size"] * f["close"],
                      "One F&O lot's rupee value (lot_size x close)."),
-    "fut_basis": (("fut_close", "dhan_close"), lambda f: f["fut_close"] / f["dhan_close"] - 1,
+    "fut_basis": (("fut_close", "close"), lambda f: f["fut_close"] / f["close"] - 1,
                   "Current-month future over spot minus 1 (same-source prices). Jumps when the contract rolls."),
-    "fut_basis_next": (("fut_close_next", "dhan_close"), lambda f: f["fut_close_next"] / f["dhan_close"] - 1,
+    "fut_basis_next": (("fut_close_next", "close"), lambda f: f["fut_close_next"] / f["close"] - 1,
                        "Next-month future over spot minus 1."),
     "fut_calendar_spread": (("fut_close", "fut_close_next"), lambda f: f["fut_close_next"] / f["fut_close"] - 1,
                             "Next-month over current-month future minus 1."),
@@ -1097,7 +1096,7 @@ def get_dhan_fields(tickers, dates: pd.DatetimeIndex, progress=None, client=None
 
     for i, t in enumerate(tickers):
         if progress:
-            progress(f"Loading Dhan data ({i + 1}/{len(tickers)})")
+            progress(f"Loading optional market data ({i + 1}/{len(tickers)})")
         if t not in info:
             print(f"[dhan] no NSE equity row in the scrip master for {t}; skipped")
             continue
@@ -1148,8 +1147,7 @@ def build_fields(ohlcv: dict, tickers, include_external_scores: bool = True, pro
         enabled = dhan_datasets()
         names = {name for dataset in enabled for name in DHAN_RAW_FIELDS[dataset]
                  if requested is None or name in requested}
-        datasets = tuple(dataset for dataset in enabled
-                         if names.intersection(DHAN_RAW_FIELDS[dataset].keys() - {"dhan_close"}))
+        datasets = tuple(dataset for dataset in enabled if names.intersection(DHAN_RAW_FIELDS[dataset]))
         dhan = {"problem": None}
         if status is not None and names:
             status["dhan"] = dhan
@@ -1160,8 +1158,6 @@ def build_fields(ohlcv: dict, tickers, include_external_scores: bool = True, pro
                     raw = get_dhan_fields(columns, dates, progress, client=client, status=dhan, datasets=datasets)
             except Exception:
                 dhan["problem"] = "Dhan's optional datasets could not be loaded."
-        if "dhan_close" in names:
-            raw["dhan_close"] = close
         missing = pd.DataFrame(np.nan, index=dates, columns=columns)
         fields.update({name: raw.get(name, missing) for name in names})
         fields.update(compute_dhan_features(fields))
