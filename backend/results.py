@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+from strategy_health import safe_health
 
 def num(v):
     try:
@@ -106,6 +107,7 @@ def adapt_result(envelope, elapsed, config):
       "ic": {"dates": [d.strftime("%Y-%m-%d") for d,_ in icp], "values": [v for _,v in icp],
              "rolling": [ic_roll_map.get(d.strftime("%Y-%m-%d")) for d,_ in icp]},
       "quantiles": quantiles, "yearly": yearly,
+      "health": safe_health(net, ic_series, r, config),
       "raw_summary": {"annual_vol": num(r.get("annual_vol")), "turnover_mean": num(r.get("turnover_mean")),
                       "factor_exposures": r.get("factor_exposures") or {}, "metadata": r.get("metadata") or {}}
     }
