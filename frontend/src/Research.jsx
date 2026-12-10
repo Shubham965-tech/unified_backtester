@@ -33,6 +33,58 @@ export function Metrics({ result }) {
   </div>;
 }
 
+const healthPercent = value => Number.isFinite(value) ? `${number(value)}%` : "—";
+
+export function StrategyHealth({ report }) {
+  const scored = report?.status === "ok" && Number.isFinite(report.score);
+  const needsReview = report?.verdict_code === "SUSPICIOUS_LEAK";
+  const [label, status] = scored
+    ? needsReview ? ["Needs review", ""]
+      : report.healthy ? ["Health threshold met", "success"] : ["Below health threshold", "error"]
+    : [report?.status === "insufficient_history" ? "Insufficient history" : "Unavailable", ""];
+  const verdict = report?.verdict || (report ? "The health report could not be computed for this run."
+    : "Run this strategy again to generate a health report.");
+  const yearly = report?.yearly ?? [];
+  const reasons = report?.reasons ?? [];
+
+  return <Panel title="Strategy health"
+    actions={scored && <div className="health-score"><span>Health score</span><strong>{number(report.score, 0)} / 100</strong></div>}>
+    <div className="panel-body">
+      <div className="health-verdict">
+        <span className={`status ${status}`}>{label}</span>
+        <p>{displayText(verdict)}</p>
+      </div>
+      {displayNotes(report?.warnings ?? []).map(warning => <p className="notice" key={warning}>{warning}</p>)}
+      {reasons.length > 0 && <details>
+        <summary>Scoring checks</summary>
+        <ul className="health-checks">{reasons.map(reason => <li key={reason}>{displayText(reason)}</li>)}</ul>
+      </details>}
+      {yearly.length > 0 && <details className="health-periods">
+        <summary>Yearly performance and market attribution</summary>
+        <p className="muted">Each period covers 252 trading days. A dash indicates an unavailable estimate.</p>
+        <div className="table-scroll" role="region" aria-label="Yearly strategy health" tabIndex={0}>
+          <table>
+            <thead><tr>
+              {["Period", "Net return", "Sharpe", "Max drawdown", "Market regime", "Beta", "Market contribution", "Strategy contribution"]
+                .map(label => <th scope="col" key={label}>{label}</th>)}
+            </tr></thead>
+            <tbody>{yearly.map(row => <tr key={row.start}>
+              <th scope="row">{row.start} – {row.end}</th>
+              <td className={tone(row.return)}>{healthPercent(row.return)}</td>
+              <td>{number(row.sharpe)}</td>
+              <td className={tone(row.max_dd)}>{healthPercent(row.max_dd)}</td>
+              <td className="health-regime">{row.market || "Unknown"}</td>
+              <td>{number(row.beta)}</td>
+              <td className={tone(row.market_part)}>{healthPercent(row.market_part)}</td>
+              <td className={tone(row.own_edge)}>{healthPercent(row.own_edge)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </details>}
+    </div>
+  </Panel>;
+}
+
 const colors = ["#ff54ad", "#c4a6ff", "#82e2cf", "#ff977f"];
 const axis = { tickLine: false, axisLine: false, tick: { fill: "#b2a9b6", fontSize: 11 } };
 

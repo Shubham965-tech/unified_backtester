@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 import data_source
+from alpha_engine import max_drawdown_series
 
 log = logging.getLogger(__name__)
 
@@ -52,19 +53,21 @@ def _num(v, scale=1.0, digits=4):
     return round(x, digits) if np.isfinite(x) else None
 
 
-def market_returns(universe):
+def market_returns(universe, price_field="close"):
     """Daily benchmark returns since 2008 (cached for an hour)."""
     ticker = data_source.BENCHMARK_TICKERS.get(str(universe).upper(), "^NSEI")
-    hit = _market_cache.get(ticker)
+    cache_key = (ticker, price_field)
+    hit = _market_cache.get(cache_key)
     if hit and time.time() - hit[0] < MARKET_TTL_SECONDS:
         return hit[1]
     end = data_source.history_window()[1]
     df = data_source.fetch_ohlcv_single(ticker, MARKET_HISTORY_START, end)
     if df.empty:
         raise RuntimeError(f"No benchmark data for {ticker}")
-    series = df["close"].pct_change().dropna()
+    prices = df[price_field]
+    series = prices.where(np.isfinite(prices) & prices.gt(0)).pct_change(fill_method=None).dropna()
     series.index = pd.to_datetime(series.index)
-    _market_cache[ticker] = (time.time(), series)
+    _market_cache[cache_key] = (time.time(), series)
     return series
 
 
@@ -89,7 +92,7 @@ def year_report_card(block):
         "end": str(block.index[-1].date()),
         "return": (1 + block).prod() - 1,
         "sharpe": (block.mean() * 252) / vol if vol > 0 else 0.0,
-        "max_dd": (curve / curve.cummax() - 1).min(),
+        "max_dd": max_drawdown_series(curve).min(),
     }
 
 
@@ -103,6 +106,28 @@ def label_market(block, normal_vol, rules):
     if ret > rules["easy_return"] and vol < normal_vol:
         return "easy"
     return "normal"
+
+
+def market_attribution(strategy, market, normal_vol, rules):
+    """Estimate the compounded return of the year's daily beta exposure."""
+    unavailable = {"market": "unknown", "beta": None, "market_part": None, "own_edge": None}
+    benchmark = market.reindex(strategy.index)
+    if not np.isfinite(benchmark).all() or benchmark.nunique() < 2:
+        return unavailable
+    variance = benchmark.var()
+    if not np.isfinite(variance) or variance <= 0:
+        return unavailable
+    beta = strategy.cov(benchmark) / variance
+    beta_returns = beta * benchmark
+    if not np.isfinite(beta_returns).all() or (beta_returns <= -1).any():
+        return unavailable
+    market_part = (1 + beta_returns).prod() - 1
+    return {
+        "market": label_market(benchmark, normal_vol, rules),
+        "beta": beta,
+        "market_part": market_part,
+        "own_edge": (1 + strategy).prod() - 1 - market_part,
+    }
 
 
 def score_the_years(table, rules, whole_max_dd):
@@ -124,7 +149,7 @@ def score_the_years(table, rules, whole_max_dd):
         reasons.append(f"FAIL quality: typical yearly Sharpe is only {med:.2f}")
 
     worst = table["max_dd"].min()
-    if worst > limit and not (whole_max_dd < limit):
+    if worst > limit and whole_max_dd >= limit:
         score += 20
         reasons.append(f"PASS pain: worst yearly drawdown {worst:.0%}, whole backtest {whole_max_dd:.0%}")
     else:
@@ -148,9 +173,11 @@ def score_the_years(table, rules, whole_max_dd):
 
 
 def make_verdict(healthy, table, rules):
-    if table["own_edge"].isna().all():
+    if table["own_edge"].isna().any():
         base = "Healthy" if healthy else "Unhealthy"
-        return "UNKNOWN_CONTEXT", f"{base}, but market data was unavailable, so luck vs skill can't be separated."
+        return "UNKNOWN_CONTEXT", (
+            f"{base} on the return checks. Market attribution was unavailable for one or more periods."
+        )
 
     bad = (table["return"] < 0) | (table["max_dd"] < rules["max_drawdown_limit"])
     bad_years, good_years = table[bad], table[~bad]
@@ -194,29 +221,21 @@ def compute_health(net, ic_series, r, config):
                 "verdict": f"Need at least {rules['min_years']} full years of returns, found {len(years)}.",
                 "warnings": [], "reasons": [], "yearly": []}
 
-    table = pd.DataFrame([year_report_card(y) for y in years])
-    warnings = []
-
+    execution = r.get("execution_config") or {}
+    price_field = execution.get("execution_price") or config.get("execution_price") or "close"
     try:
-        market = market_returns(config.get("universe"))
-        normal_vol = market.groupby(market.index.year).std().median() * np.sqrt(252)
-        table["market"] = [label_market(market.loc[s:e], normal_vol, rules)
-                           for s, e in zip(table["start"], table["end"])]
-        betas, parts, extras = [], [], []
-        for s, e in zip(table["start"], table["end"]):
-            strat = net.loc[s:e].dropna()
-            mkt = market.reindex(strat.index).fillna(0)
-            beta = strat.cov(mkt) / mkt.var() if mkt.var() > 0 else 0.0
-            strat_ret, mkt_ret = (1 + strat).prod() - 1, (1 + mkt).prod() - 1
-            betas.append(beta)
-            parts.append(beta * mkt_ret)
-            extras.append(strat_ret - beta * mkt_ret)
-        table["beta"], table["market_part"], table["own_edge"] = betas, parts, extras
+        market = market_returns(config.get("universe"), price_field)
     except Exception as error:
         log.warning("Health: market data unavailable: %s", error)
-        warnings.append("Market data was unavailable, so luck vs skill could not be separated.")
-        table["market"] = "unknown"
-        table["beta"] = table["market_part"] = table["own_edge"] = np.nan
+        market = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+    normal_vol = market.groupby(market.index.year).std().median() * np.sqrt(252)
+    table = pd.DataFrame([
+        {**year_report_card(year), **market_attribution(year, market, normal_vol, rules)}
+        for year in years
+    ])
+    warnings = []
+    if table["own_edge"].isna().any():
+        warnings.append("Market attribution requires usable benchmark returns on every strategy date in a period.")
 
     score, reasons = score_the_years(table, rules, _f(r.get("max_drawdown")))
     healthy = bool(score >= rules["pass_score"])
@@ -242,7 +261,7 @@ def compute_health(net, ic_series, r, config):
         warnings.append(f"Strategy barely trades (turnover {turnover:.2f}/yr). "
                         f"It may just be a buy-and-hold basket.")
     if r.get("survivorship_bias_risk"):
-        warnings.append("Survivorship bias risk: stock list is today's constituents, so past returns are flattered.")
+        warnings.append("The historical universe can omit securities that exited or were delisted, introducing survivorship bias.")
 
     if healthy and code == "GOOD_AND_ROBUST" and state != "positive":
         code = "GOOD_BUT_SIGNAL_UNPROVEN"
@@ -256,11 +275,10 @@ def compute_health(net, ic_series, r, config):
 
     ic_mean, sharpe_net = _f(r.get("ic_mean")), _f(r.get("sharpe_net"))
     if ic_mean > rules["leak_ic"] or sharpe_net > rules["leak_sharpe"]:
-        warnings.append(f"Suspiciously perfect (IC {ic_mean:.2f}, Sharpe {sharpe_net:.1f}). "
-                        f"Check the expression for look-ahead, e.g. a negative delay.")
+        warnings.append(f"High backtest metrics (IC {ic_mean:.2f}, Sharpe {sharpe_net:.1f}). "
+                        "Review the data and expression for look-ahead or overfitting.")
         code = "SUSPICIOUS_LEAK"
-        verdict = ("Results are too good to be true. This almost always means the expression uses "
-                   "future data. Do not trust this score until the expression is checked.")
+        verdict = "The backtest exceeded a high-performance threshold and merits further review."
 
     yearly = [{"start": row["start"], "end": row["end"],
                "return": _num(row["return"], 100, 2), "sharpe": _num(row["sharpe"], 1, 2),

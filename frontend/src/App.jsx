@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, ArrowDownToLine, ArrowRight, BookOpen, ChevronRight, CircleCheck, FlaskConical,
   FolderOpen, GitCompare, History, Menu, Play, Plus, Search, X } from "lucide-react";
 import { getRun, post, request } from "./api";
-import { Alert, Assistant, Metrics, Panel, Performance, number, percent, tone } from "./Research";
+import { Alert, Assistant, Metrics, Panel, Performance, StrategyHealth, number, percent, tone } from "./Research";
 import { displayNotes, displayText } from "./display";
 import brandLogo from "./assets/profnitt-tools.png";
 
@@ -342,7 +342,10 @@ export default function App() {
               <Assistant enabled={assistantConfig?.enabled === true} maxPromptChars={assistantConfig?.max_prompt_chars}
                 result={result} useDraft={useTemplate}/></div>
           </div>
-          {result && <Diagnostics result={result}/>}
+          {result && <>
+            <StrategyHealth report={result.health} key={result.experiment_id}/>
+            <Diagnostics result={result}/>
+          </>}
           <Panel title="Recent runs" actions={<button className="button secondary" onClick={() => navigate("history")}>Run history <ArrowRight size={14}/></button>}>
             <RunList rows={rows.items} open={openRun}/>
           </Panel>

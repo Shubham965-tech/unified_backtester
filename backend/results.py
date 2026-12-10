@@ -1,5 +1,7 @@
 import numpy as np
 import pandas as pd
+
+from alpha_engine import max_drawdown_series
 from strategy_health import safe_health
 
 def num(v):
@@ -49,7 +51,7 @@ def adapt_result(envelope, elapsed, config):
         yr = yr.dropna()
         if yr.empty: continue
         cum = (1 + yr).cumprod()
-        dd = cum / cum.cummax().clip(lower=1) - 1
+        dd = max_drawdown_series(cum)
         vol = yr.std(ddof=1) * np.sqrt(252) if len(yr) > 1 else np.nan
         sharpe = yr.mean() / yr.std(ddof=1) * np.sqrt(252) if len(yr)>1 and yr.std(ddof=1)>0 else np.nan
         iv = [v for d,v in icp if d.year == year and v is not None]
@@ -68,10 +70,17 @@ def adapt_result(envelope, elapsed, config):
                               "cumulative_return": num(row.get("cumulative_return"))})
     quantiles.sort(key=lambda x: x["bucket"])
     meta = r.get("universe_metadata") or {}
+    run_metadata = r.get("metadata") or {}
     coverage = r.get("coverage") or {}
     warnings = []
-    if not r.get("survivorship_bias_risk") and not meta.get("point_in_time", False):
+    if r.get("survivorship_bias_risk"):
+        warnings.append("A single snapshot of index constituents is used across all backtest dates, which can introduce survivorship bias.")
+    elif not meta.get("point_in_time", False):
         warnings.append("Point-in-time membership is unavailable for this run.")
+    if days := run_metadata.get("deferred_rebalance_days"):
+        warnings.append(f"Rebalances were deferred on {days} trading days because an execution price was missing or invalid.")
+    if days := run_metadata.get("stale_price_days"):
+        warnings.append(f"Positions used their last valid price on {days} trading days until a new quote became available.")
     if coverage.get("min_coverage") is not None and coverage["min_coverage"] < .7:
         warnings.append("Minimum cross-sectional signal coverage fell below 70%.")
     if config.get("execution_lag_bars") == 0:
@@ -109,6 +118,6 @@ def adapt_result(envelope, elapsed, config):
       "quantiles": quantiles, "yearly": yearly,
       "health": safe_health(net, ic_series, r, config),
       "raw_summary": {"annual_vol": num(r.get("annual_vol")), "turnover_mean": num(r.get("turnover_mean")),
-                      "factor_exposures": r.get("factor_exposures") or {}, "metadata": r.get("metadata") or {}}
+                      "factor_exposures": r.get("factor_exposures") or {}, "metadata": run_metadata}
     }
 

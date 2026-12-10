@@ -113,6 +113,15 @@ summary { color: #365341; padding-block: 7px; cursor: pointer; font-size: 11.5px
 .diagnostics > div { display: grid; gap: 3px; padding: 7px 9px; background: #f4f7f2; border: 1px solid var(--border); border-radius: 6px; }
 .diagnostics span { font-size: 10.5px; color: var(--muted); }
 .diagnostics strong { font: 400 15px var(--mono); }
+.health-score { display: grid; text-align: right; white-space: nowrap; }
+.health-score span { color: var(--muted); font-size: 10.5px; }
+.health-score strong { font: 400 19px var(--mono); }
+.health-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; }
+.health-verdict p { flex: 1 1 260px; font-size: 12px; overflow-wrap: anywhere; }
+.health-checks { margin: 0; padding-inline-start: 20px; font-size: 12px; }
+.health-checks li + li { margin-block-start: 4px; }
+.health-periods { min-width: 0; }
+.health-regime { text-transform: capitalize; }
 .table-scroll { overflow-x: auto; position: relative; width: 100%; }
 table { width: 100%; border-spacing: 0; text-align: left; }
 th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 11.5px; }
