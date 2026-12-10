@@ -91,6 +91,39 @@ class DhanClientTest(unittest.TestCase):
             out = self.client(lambda r: replies.pop(0)).daily(1, "NSE_EQ", "EQUITY", "a", "b")
         self.assertTrue(out.empty)
 
+    def test_retries_transport_errors_and_honors_retry_after(self):
+        replies = [httpx.ReadTimeout("timeout"), httpx.Response(429, headers={"Retry-After": "4"}),
+                   httpx.Response(200, json={})]
+
+        def handler(_request):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with patch.object(ds.time, "sleep") as sleep:
+            self.assertTrue(self.client(handler).daily(11, "NSE_EQ", "EQUITY", "a", "b").empty)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.5, 4, .35])
+
+    def test_long_retry_after_and_malformed_json_return_stable_errors(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(429, headers={"Retry-After": "120"}, text="upstream details")
+
+        with patch.object(ds.time, "sleep"), self.assertRaisesRegex(ds.DhanUnavailable, "HTTP 429"):
+            self.client(handler).daily(11, "NSE_EQ", "EQUITY", "a", "b")
+        self.assertEqual(len(requests), 1)
+        with patch.object(ds.time, "sleep"), self.assertRaisesRegex(ds.DhanResponseError, "invalid historical data"):
+            self.client(lambda _: httpx.Response(200, text="broken JSON")).daily(11, "NSE_EQ", "EQUITY", "a", "b")
+
+    def test_no_data_response_is_empty_for_prelisting_ranges(self):
+        reply = httpx.Response(400, json={"errorCode": "DH-907", "errorType": "Data_Error",
+                                         "errorMessage": "System is unable to fetch data due to incorrect parameters or no data present"})
+        frame = self.client(lambda _request: reply).daily(11, "NSE_EQ", "EQUITY", "2016-01-01", "2016-02-01")
+        self.assertTrue(frame.empty)
+
 
 def intraday_payload(day, n=75):
     start = pd.Timestamp(f"{day} 09:15", tz=IST)
@@ -129,6 +162,7 @@ MASTER = pd.DataFrame([
      "SERIES": "EQ", "TICK_SIZE": 5.0, "MTF_LEVERAGE": 3.0},
     {"EXCH_ID": "NSE", "SEGMENT": "E", "SECURITY_ID": 13, "INSTRUMENT": "EQUITY", "UNDERLYING_SYMBOL": "BBB",
      "SERIES": "BE", "TICK_SIZE": 5.0, "MTF_LEVERAGE": 0.0},
+    {"EXCH_ID": "NSE", "SEGMENT": "I", "SECURITY_ID": 201, "INSTRUMENT": "INDEX", "DISPLAY_NAME": "Nifty 50"},
     {"EXCH_ID": "NSE", "SEGMENT": "D", "SECURITY_ID": 901, "INSTRUMENT": "FUTSTK", "UNDERLYING_SYMBOL": "AAA",
      "LOT_SIZE": 500, "SM_FREEZE_QTY": 9000, "SM_EXPIRY_DATE": "2099-02-24 14:30:00"},
     {"EXCH_ID": "NSE", "SEGMENT": "D", "SECURITY_ID": 902, "INSTRUMENT": "FUTSTK", "UNDERLYING_SYMBOL": "AAA",
@@ -153,6 +187,12 @@ class FakeDhan:
     def __init__(self):
         self.calls = []
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        pass
+
     @staticmethod
     def days(a, b):
         return pd.bdate_range(a, pd.Timestamp(b) - pd.Timedelta(days=1))
@@ -166,8 +206,10 @@ class FakeDhan:
         self.calls.append(("daily", sid, seg, expiry_code, a, b))
         d = self.days(a, b)
         n = np.arange(len(d))
-        base = {"NSE_EQ": 100.0, "NSE_FNO": 101.0 + expiry_code}[seg]
-        raw = {"timestamp": [epoch(x) for x in d], "close": (base + n).tolist(), "volume": [1000] * len(d)}
+        base = {"NSE_EQ": 100.0, "NSE_FNO": 101.0 + expiry_code, "IDX_I": 20_000.0}[seg]
+        raw = {"timestamp": [epoch(x) for x in d],
+               **{field: (base + n).tolist() for field in ("open", "high", "low", "close")},
+               "volume": [1000] * len(d)}
         if oi:
             raw["open_interest"] = (5000 + 100 * n + 1000 * expiry_code).tolist()
         return ds._dhan_frame(raw) if len(d) else pd.DataFrame()
@@ -212,7 +254,7 @@ class DhanFieldsTest(DhanCase):
         self.assertAlmostEqual(fields["atm_iv"]["AAA"].iloc[0], 20.0)
         self.assertAlmostEqual(fields["iv_skew"]["AAA"].iloc[0], 6.0)
         self.assertAlmostEqual(fields["straddle_pct"]["AAA"].iloc[0], 0.1)
-        self.assertAlmostEqual(fields["fut_basis"]["AAA"].iloc[0], 101 / 100 - 1)
+        self.assertAlmostEqual(fields["fut_basis"]["AAA"].iloc[0], 101 / self.ohlcv["close"]["AAA"].iloc[0] - 1)
         self.assertAlmostEqual(fields["fut_roll_ratio"]["AAA"].iloc[0], 6000 / 11000)
         self.assertTrue((fields["ret_first30"]["AAA"].dropna() > 0).all())
 
@@ -246,42 +288,31 @@ class DhanFieldsTest(DhanCase):
         self.assertIn("vwap", fields)
         self.assertTrue(fields["atm_iv"].isna().all().all())        # advertised, so it exists, but empty
 
-    def test_rejected_token_falls_back_to_yahoo_for_price_fields(self):
+    def test_rejected_optional_download_leaves_only_daily_data_and_cached_values(self):
         class Denied(FakeDhan):
             def intraday(self, *a):
                 raise PermissionError("expired")
+
         fake = Denied()
         with patch.object(ds, "DhanClient", return_value=fake):
             fields = ds.build_fields(self.ohlcv, ["AAA", "BBB"], include_external_scores=False)
-        o = self.ohlcv
-        pd.testing.assert_frame_equal(fields["vwap"], (o["high"] + o["low"] + o["close"]) / 3)
-        pd.testing.assert_frame_equal(fields["intraday_close"], o["close"])
-        self.assertTrue(fields["fut_oi"].isna().all().all())          # no Yahoo equivalent: honest NaN
+        self.assertTrue(fields["vwap"].isna().all().all())
+        self.assertTrue(fields["intraday_close"].isna().all().all())
+        self.assertTrue(fields["fut_oi"].isna().all().all())
+        pd.testing.assert_frame_equal(fields["dhan_close"], self.ohlcv["close"])
         self.assertIn("momentum_20", fields)
-        self.assertEqual(len(fake.calls), 0)                           # after the rejection nothing else is requested
+        self.assertEqual(fake.calls, [])
 
-    def test_short_gap_is_bridged_and_long_gap_falls_back_to_yahoo(self):
-        ohlcv = make_ohlcv(days=14, tickers=("AAA", "BBB"))
-        raw = pd.DataFrame(50.0, ohlcv["close"].index, ["AAA", "BBB"])
-        raw.iloc[0, 0] = np.nan          # one missing day at the very front: nothing to bridge from
-        raw.iloc[3:5, 0] = np.nan        # two days: bridged
-        raw.iloc[8:11, 0] = np.nan       # three days: Yahoo
-        raw.iloc[7:, 1] = np.nan         # trailing outage of 7 days: Yahoo
-        out = ds.complete_dhan_fields({"dhan_close": raw}, ohlcv)["dhan_close"]
-        close = ohlcv["close"]
-        self.assertTrue(np.isnan(out["AAA"].iloc[0]))
-        self.assertTrue((out["AAA"].iloc[3:5] == 50.0).all())
-        pd.testing.assert_series_equal(out["AAA"].iloc[8:11], close["AAA"].iloc[8:11])
-        self.assertTrue((out["AAA"].iloc[[1, 2, 5, 6, 7, 11, 12, 13]] == 50.0).all())
-        self.assertTrue((out["BBB"].iloc[:7] == 50.0).all())
-        pd.testing.assert_series_equal(out["BBB"].iloc[7:], close["BBB"].iloc[7:])
-
-    def test_trailing_one_day_lag_is_bridged(self):
-        ohlcv = make_ohlcv(days=10, tickers=("AAA",))
-        raw = pd.DataFrame(50.0, ohlcv["close"].index, ["AAA"])
-        raw.iloc[-1, 0] = np.nan         # today's bar not published yet
-        out = ds.complete_dhan_fields({"fut_oi": raw}, ohlcv)["fut_oi"]
-        self.assertEqual(out["AAA"].iloc[-1], 50.0)
+    def test_only_datasets_required_by_the_expression_are_loaded(self):
+        fake = FakeDhan()
+        with patch.object(ds, "DhanClient", return_value=fake):
+            core = ds.build_fields(self.ohlcv, ["AAA", "BBB"], expression="rank(momentum_20)")
+            self.assertIn("momentum_20", core)
+            self.assertEqual(fake.calls, [])
+            subset = ds.build_fields(self.ohlcv, ["AAA", "BBB"], expression="rank(vwap_dev)")
+        self.assertIn("vwap_dev", subset)
+        self.assertTrue(fake.calls)
+        self.assertTrue(all(call[0] == "intraday" for call in fake.calls))
 
     def test_cached_rows_survive_a_download_failure_and_missing_days_are_retried(self):
         fake, info = FakeDhan(), {"equity_id": 11}
@@ -351,78 +382,37 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("momentum_20", data["fields"])
 
 
-def dhan_status(yahoo, problem=None, last="2026-12-03"):
-    return {"dhan": {"problem": problem, "yahoo": yahoo, "last_date": last, "n_tickers": 50}}
+class DataNoticeTest(DhanCase):
+    def test_only_gaps_intersecting_expression_fields_and_run_dates_are_reported(self):
+        dates = self.ohlcv["close"].index
+        fake = FakeDhan()
+        bars = pd.DataFrame({"vwap": 100.0, "intraday_close": 101.0}, index=dates[:-1])
+        with patch.object(ds, "DhanClient", return_value=fake), \
+             patch.dict(ds._DHAN_FETCHERS, {"intraday": lambda *_args: bars}):
+            status = {}
+            fields = ds.build_fields(self.ohlcv, ["AAA", "BBB"], status=status, expression="rank(vwap_dev)")
+        start, end = dates[0].date().isoformat(), dates[-1].date().isoformat()
+        self.assertEqual(ds.data_notices(status, "rank(momentum_20)", start, end), [])
+        self.assertEqual(ds.data_notices(status, "rank(vwap_dev)", start, dates[-2].date().isoformat()), [])
+        (notice,) = ds.data_notices(status, "rank(vwap_dev)", start, end)
+        self.assertIn("intraday_close, vwap", notice)
+        self.assertIn(end, notice)
+        self.assertTrue(fields["vwap"].iloc[-1].isna().all())
 
-
-def yahoo_entry(field, first, last, tickers=50):
-    return {"field": field, "first": first, "last": last, "tickers": tickers}
-
-
-class DataNoticeTest(unittest.TestCase):
-    def test_no_notice_when_dhan_not_configured_or_nothing_fell_back(self):
-        self.assertEqual(ds.data_notices({}, "rank(vwap)", "2026-01-01", "2026-12-03"), [])
-        self.assertEqual(ds.data_notices(dhan_status([]), "rank(vwap)", "2026-01-01", "2026-12-03"), [])
-
-    def test_ongoing_outage_says_dhan_is_not_connected_and_names_yf(self):
-        status = dhan_status([yahoo_entry("vwap", "2026-11-28", "2026-12-03")], problem="Dhan rejected the credentials (HTTP 401).")
-        (msg,) = ds.data_notices(status, "rank(vwap)", "2026-01-01", "2026-12-03")
-        self.assertIn("Dhan is not connected", msg)
-        self.assertIn("YF is the fallback for vwap from 2026-11-28 to 2026-12-03", msg)
-        self.assertIn("mismatches are possible", msg)
-        self.assertNotIn("Yahoo", msg)            # the frontend would rewrite that to a generic phrase
-
-    def test_outage_without_a_connection_problem_is_worded_as_missing_data(self):
-        status = dhan_status([yahoo_entry("vwap", "2026-11-28", "2026-12-03")])
-        self.assertIn("Dhan has no recent data", ds.data_notices(status, "rank(vwap)", "2026-01-01", "2026-12-03")[0])
-
-    def test_only_fields_the_expression_uses_are_reported_including_via_engineered_fields(self):
-        status = dhan_status([yahoo_entry("vwap", "2026-11-28", "2026-12-03"), yahoo_entry("intraday_close", "2026-11-28", "2026-12-03"),
-                              yahoo_entry("dhan_close", "2026-11-28", "2026-12-03")])
-        self.assertEqual(ds.data_notices(status, "rank(momentum_20)", "2026-01-01", "2026-12-03"), [])
-        (msg,) = ds.data_notices(status, "rank(vwap_dev)", "2026-01-01", "2026-12-03")   # vwap_dev needs vwap + intraday_close
-        self.assertIn("intraday_close, vwap from", msg)
-        self.assertNotIn("dhan_close", msg)
-
-    def test_history_before_dhan_starts_is_mentioned_without_saying_dhan_is_down(self):
-        status = dhan_status([yahoo_entry("vwap", "2017-01-02", "2020-06-30", tickers=48)])
-        (msg,) = ds.data_notices(status, "rank(vwap)", "2018-01-01", "2026-12-03")
-        self.assertTrue(msg.startswith("YF supplied vwap from 2018-01-01 to 2020-06-30 (48 of 50 symbols)"))
-        self.assertNotIn("not connected", msg)
-
-    def test_fallback_outside_the_backtest_window_is_ignored(self):
-        status = dhan_status([yahoo_entry("vwap", "2017-01-02", "2017-06-30")])
-        self.assertEqual(ds.data_notices(status, "rank(vwap)", "2018-01-01", "2026-12-03"), [])
-
-
-class DhanOutageEndToEndTest(DhanCase):
-    """A rejected token reaches the run result as a warning the frontend already renders."""
-
-    def test_warning_reaches_the_result_and_two_day_lag_stays_silent(self):
-        import results
-
+    def test_optional_outage_causes_actionable_error_only_for_dependent_signals(self):
         class Denied(FakeDhan):
             def intraday(self, *a):
                 raise PermissionError("Dhan rejected the credentials (HTTP 401).")
-        ohlcv = make_ohlcv(days=260, tickers=tuple("ABCDEFGH"))
-        mask = ohlcv["close"].notna()
-        meta = {"name": "NIFTY50", "point_in_time": False, "survivorship_bias_risk": True}
-        info = {t: {"equity_id": i, "tick_size": 5, "mtf_leverage": 1, "lot_size": None, "freeze_qty": None}
-                for i, t in enumerate("ABCDEFGH")}
 
-        def run(expression):
-            with patch.object(ds, "resolve_dhan_instruments", return_value=info), \
-                 patch.object(ds, "DhanClient", return_value=Denied()):
-                return engine.run_backtest(expression, "NIFTY50", "2026-06-01", str(ohlcv["close"].index.max().date()), ohlcv=ohlcv,
-                                           universe_mask_and_meta=(mask, meta), benchmark_price=ohlcv["close"].mean(axis=1),
-                                           include_external_scores=False, _skip_tracker=True)
-        used = run("rank(vwap_dev)")
-        (notice,) = used.universe_metadata["data_notices"]
-        self.assertIn("Dhan is not connected", notice)
-        self.assertEqual(run("rank(momentum_20)").universe_metadata["data_notices"], [])
-        config = {"data_mode": "x", "start": "2026-06-01", "end": "2026-12-31"}
-        envelope = {"result": {"universe_metadata": {**used.universe_metadata, "data_assets": 8, "requested_assets": 8}}}
-        self.assertIn(notice, results.adapt_result(envelope, 1.0, config)["warnings"])
+        ohlcv = make_ohlcv(days=50, tickers=("AAA", "BBB"))
+        meta = {"name": "NIFTY50", "point_in_time": False, "survivorship_bias_risk": True}
+        with patch.object(ds, "DhanClient", return_value=Denied()):
+            args = {"ohlcv": ohlcv, "universe_mask_and_meta": (ohlcv["close"].notna(), meta),
+                    "benchmark_price": ohlcv["close"]["AAA"], "_skip_tracker": True}
+            with self.assertRaisesRegex(ValueError, "Dhan rejected the credentials"):
+                engine.run_backtest("rank(vwap_dev)", "NIFTY50", "2026-01-05", "2026-03-10", **args)
+            result = engine.run_backtest("rank(momentum_20)", "NIFTY50", "2026-01-05", "2026-03-10", **args)
+        self.assertEqual(result.universe_metadata["data_notices"], [])
 
 
 class ThrottleTest(DhanCase):
@@ -438,66 +428,69 @@ class ThrottleTest(DhanCase):
         self.assertGreater(len(fake.calls), calls)
 
 
-class FakeYahoo:
-    """Stands in for yfinance: serves `series` (a close-price Series) between start and end, records calls."""
+class DhanDailyTest(DhanCase):
+    def test_equity_and_index_daily_calls_use_separate_cache_keys(self):
+        fake = FakeDhan()
+        with patch.object(ds, "DhanClient", return_value=fake):
+            equities = ds.get_ohlcv(["AAA", "ZZZ"], "2026-01-05", "2026-01-06")
+            benchmark = ds.fetch_benchmark("NIFTY50", equities["close"].index)
+            cached = ds.get_ohlcv(["AAA"], "2026-01-05", "2026-01-06")
+        self.assertEqual(fake.calls, [
+            ("daily", 11, "NSE_EQ", 0, "2026-01-05", "2026-01-07"),
+            ("daily", 201, "IDX_I", 0, "2026-01-05", "2026-01-07"),
+        ])
+        self.assertTrue(equities["close"]["ZZZ"].isna().all())
+        pd.testing.assert_series_equal(cached["close"]["AAA"], equities["close"]["AAA"])
+        self.assertEqual(benchmark.to_list(), [20_000.0, 20_001.0])
 
-    def __init__(self, series):
-        self.series, self.calls = series, []
+    def test_one_day_same_day_refresh_and_wider_cached_tail(self):
+        fake = FakeDhan()
+        with patch.object(ds, "DhanClient", return_value=fake):
+            short = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-05")
+            tail = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-09")
+            refreshed = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-05", force_refresh=True)
+            whole = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-09")
+        self.assertEqual(len(short), 1)
+        self.assertEqual(len(refreshed), 1)
+        self.assertEqual(len(fake.calls), 3)
+        pd.testing.assert_frame_equal(whole, tail)
 
-    def download(self, ticker, start, end, **kwargs):
-        self.calls.append((start, end))
-        part = self.series[(self.series.index >= start) & (self.series.index < end)]
-        return pd.DataFrame({"Open": part, "High": part, "Low": part, "Close": part, "Volume": 1000.0})
-
-
-class YahooCacheTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        patcher = patch.dict(ds.CONFIG, {"cache_dir": self.tmp.name})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.days = pd.bdate_range("2026-01-05", "2026-02-27")
-        self.series = pd.Series(np.linspace(100, 120, len(self.days)), self.days)
-        self.path = ds._cache_path(ds.to_yf_ticker("AAA"))
-        old = self.series[:"2026-02-13"]                                   # cache stops two weeks short
-        pd.DataFrame({"open": old, "high": old, "low": old, "close": old, "volume": 1000.0}).rename_axis("date").to_parquet(self.path)
-        os.utime(self.path, (1, 1))                                       # stale: due for a refresh
-
-    def fetch(self, fake, start="2026-01-05", end="2026-02-27"):
-        with patch.object(ds, "yf", fake):
-            return ds.fetch_ohlcv_single("AAA", start, end)
-
-    def test_only_the_missing_tail_is_downloaded_and_merged(self):
-        fake = FakeYahoo(self.series)
-        out = self.fetch(fake)
-        self.assertEqual(len(fake.calls), 1)
-        self.assertEqual(fake.calls[0][0], "2026-02-06")                   # last cached day minus a week, not 2026-01-05
-        self.assertEqual(out.index.max(), pd.Timestamp("2026-02-27"))
-        self.assertEqual(len(out), len(self.days))
-        self.assertTrue(out.index.is_unique)
-        self.assertEqual(len(pd.read_parquet(self.path)), len(self.days))   # cache holds the merged series
-
-    def test_changed_adjustment_forces_a_full_redownload(self):
-        fake = FakeYahoo(self.series * 0.5)                                # a split/dividend rewrote history
-        out = self.fetch(fake)
+    def test_older_nonoverlapping_request_backfills_up_to_the_cache_start(self):
+        fake = FakeDhan()
+        with patch.object(ds, "DhanClient", return_value=fake):
+            ds.fetch_ohlcv_single("AAA", "2026-02-02", "2026-02-06")
+            older = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-09")
+            complete = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-02-06")
+        self.assertEqual(len(older), 5)
         self.assertEqual(len(fake.calls), 2)
-        self.assertEqual(fake.calls[1][0], "2026-01-05")
-        self.assertAlmostEqual(out["close"].iloc[0], 50.0)                 # nothing stitched from the old scale
+        self.assertEqual(list(complete.index), list(pd.bdate_range("2026-01-05", "2026-02-06")))
 
-    def test_cache_checked_within_the_hour_makes_no_request(self):
-        os.utime(self.path)                                               # fresh
-        fake = FakeYahoo(self.series)
-        out = self.fetch(fake)
-        self.assertEqual(fake.calls, [])
-        self.assertEqual(out.index.max(), pd.Timestamp("2026-02-13"))
+    def test_corrupt_daily_cache_is_rebuilt_and_failed_write_preserves_previous_snapshot(self):
+        from pathlib import Path
 
-    def test_nothing_newer_available_keeps_cache_and_postpones_the_next_check(self):
-        fake = FakeYahoo(self.series[:"2026-02-13"])
-        self.fetch(fake)
+        fake = FakeDhan()
+        parquet, _ = ds._dhan_cache_paths("daily", "NSE_EQ_11")
+        Path(parquet).write_bytes(b"incomplete parquet")
+        with patch.object(ds, "DhanClient", return_value=fake):
+            original = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-09")
+            with patch.object(ds.os, "replace", side_effect=OSError("disk unavailable")):
+                extended = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-12")
+            cached = ds.fetch_ohlcv_single("AAA", "2026-01-05", "2026-01-09")
+        self.assertEqual(len(extended), len(original) + 1)
+        self.assertEqual(len(fake.calls), 2)
+        pd.testing.assert_frame_equal(cached, original)
+
+    def test_required_data_rejects_an_expired_token_without_retrying_other_symbols(self):
+        class Denied(FakeDhan):
+            def daily(self, *args):
+                self.calls.append(args)
+                raise PermissionError("Dhan rejected the credentials.")
+
+        fake = Denied()
+        with patch.object(ds, "DhanClient", return_value=fake):
+            with self.assertRaisesRegex(PermissionError, "Dhan rejected"):
+                ds.get_ohlcv(["AAA", "BBB"], "2026-01-05", "2026-01-07")
         self.assertEqual(len(fake.calls), 1)
-        self.fetch(fake)
-        self.assertEqual(len(fake.calls), 1)                              # mtime was refreshed
 
 
 class HistoryTest(unittest.TestCase):
@@ -545,11 +538,11 @@ class SingleSourceTest(unittest.TestCase):
         self.assertIs(assistant.field_docs, ds.field_docs)
         self.assertIs(assistant.field_names, ds.field_names)
 
-    def test_market_info_names_dhan_only_when_configured(self):
+    def test_market_info_identifies_dhan(self):
         with patch.dict(os.environ, {"DHAN_CLIENT_ID": "", "DHAN_ACCESS_TOKEN": ""}), patch.dict(ds._DHAN_OVERRIDE, clear=True):
-            self.assertEqual(ds.market_info("NIFTY50")["source"], "Yahoo Finance")
+            self.assertEqual(ds.market_info("NIFTY50")["source"], "Dhan")
         with patch.dict(os.environ, {"DHAN_CLIENT_ID": "c", "DHAN_ACCESS_TOKEN": "t"}):
-            self.assertEqual(ds.market_info("NIFTY50")["source"], "Dhan + Yahoo Finance")
+            self.assertEqual(ds.market_info("NIFTY50")["source"], "Dhan")
 
     def test_only_the_data_layer_talks_to_providers(self):
         import pathlib
@@ -569,12 +562,15 @@ class AppEndpointTest(unittest.TestCase):
         with patch.dict(os.environ, {"DHAN_CLIENT_ID": "c", "DHAN_ACCESS_TOKEN": "t"}):
             health, meta = client.get("/api/health").get_json(), client.get("/api/meta").get_json()
         self.assertTrue(health["dhan_configured"])
-        self.assertEqual(health["market"]["source"], "Dhan + Yahoo Finance")
+        self.assertEqual(health["market"]["source"], "Dhan")
         self.assertIn("vwap", meta["fields"]["native"])
         self.assertIn("fut_basis", meta["fields"]["engineered"])
         with patch.dict(os.environ, {"DHAN_CLIENT_ID": "", "DHAN_ACCESS_TOKEN": ""}), patch.dict(ds._DHAN_OVERRIDE, clear=True):
             plain = client.get("/api/meta").get_json()
+            response = client.post("/api/runs", json={"expression": "rank(close)", "start": "2025-01-02", "end": "2025-01-31"})
         self.assertEqual(plain["fields"]["native"], ds.NATIVE_FIELDS)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()["error"]["type"], "DhanNotConfigured")
 
 
 if __name__ == "__main__":

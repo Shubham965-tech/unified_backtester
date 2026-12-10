@@ -1,6 +1,7 @@
 """HTTP API and local dashboard."""
 
 import os
+import sqlite3
 from pathlib import Path
 from threading import BoundedSemaphore
 from time import sleep
@@ -12,7 +13,7 @@ from flask_cors import CORS
 import alpha_engine as engine
 import data_source
 import assistant
-from runs import ACTIVE, QueueFull, Runs
+from runs import ACTIVE, QueueFull, RunConflict, Runs
 from assistant_jobs import AssistantJobs, AssistantQueueFull
 from gemini_provider import ANALYSIS_MODEL, MODEL, describe_failure
 from market_policy import DATA_MODE, UNIVERSE, is_live_nifty50, restrict_market
@@ -48,6 +49,12 @@ def fail(message, status=400, kind="ValidationError"):
     return jsonify({"error": {"type": kind, "message": message}}), status
 
 
+@app.errorhandler(sqlite3.Error)
+def storage_unavailable(error):
+    app.logger.error("Backtest storage unavailable", exc_info=error)
+    return fail("Backtest storage is temporarily unavailable. Try again shortly.", 503, "StorageUnavailable")
+
+
 @app.before_request
 def start_worker():
     if request.path.startswith("/api/"):
@@ -66,7 +73,7 @@ def assets(filename):
 
 @app.get("/api/health")
 def health():
-    return jsonify({"status": "ok", "engine": "alpha_engine", "yfinance_available": data_source.yfinance_available(),
+    return jsonify({"status": "ok", "engine": "alpha_engine",
                     "dhan_configured": data_source.dhan_enabled(),
                     "data_mode": DATA_MODE, "tracker_count": runs.list(0)["total"],
                     "market": data_source.market_info(UNIVERSE),
@@ -116,7 +123,7 @@ def normalize(body):
     config = {**defaults, **{key: value for key, value in config.items() if value is not None}}
     if config["n_buckets"] > 500:
         raise ValueError("Choose at most 500 portfolio buckets.")
-    return {**config, "name": name.strip(), "data_mode": DATA_MODE}
+    return {**config, "name": name.strip(), "data_mode": DATA_MODE, "data_source": data_source.MARKET_SOURCE}
 
 
 @app.post("/api/runs")
@@ -126,12 +133,21 @@ def submit():
     if not request.is_json:
         return fail("Send Content-Type application/json.", 415)
     try:
+        request_key = request.headers.get("Idempotency-Key")
+        if request_key is not None and (not 1 <= len(request_key) <= 128
+                                        or not request_key.isascii() or not request_key.isprintable()
+                                        or any(char.isspace() for char in request_key)):
+            raise ValueError("Idempotency-Key must contain 1–128 printable ASCII characters without spaces.")
         config = normalize(request.get_json(silent=True))
-        run = runs.submit(config)
+        if not data_source.dhan_enabled():
+            return fail("Configure DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN to run backtests.", 503, "DhanNotConfigured")
+        run = runs.submit(config, request_key)
     except (ValueError, TypeError, OverflowError) as error:
         return fail(str(error))
     except QueueFull as error:
         return fail(str(error), 429, "QueueFull")
+    except RunConflict as error:
+        return fail(str(error), 409, "IdempotencyConflict")
     if not sync:
         return jsonify(run), 202, {"Location": f"/api/runs/{run['id']}"}
     while run["status"] in ACTIVE:

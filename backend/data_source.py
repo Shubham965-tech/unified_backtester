@@ -1,5 +1,5 @@
-"""Single source of data for the backtester: Yahoo Finance OHLCV, universes, external
-score CSVs, engineered features and (when credentials are set) Dhan data. The tester
+"""Single source of data for the backtester: Dhan OHLCV and benchmark, universes,
+external score CSVs, and engineered features. The tester
 (alpha_engine.py) imports everything it needs from here.
 
 Public API - other modules should get data only through these:
@@ -8,31 +8,29 @@ Public API - other modules should get data only through these:
   field_catalog()                      -> {native, engineered, docs} of the fields currently served
   configure_dhan(id, token)            -> enable Dhan fields without environment variables
                                           (normally: DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN in backend/.env)
-  python data_source.py [UNIVERSE]     -> warm every cache from the command line"""
+  python data_source.py [UNIVERSE]     -> refresh the daily candle caches"""
 
 import ast
 import glob
-import importlib.util
 import json
+import logging
 import os
 import re
+import tempfile
 import time
 import warnings
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
 import numpy as np
 import pandas as pd
-try:
-    import yfinance as yf
-except ImportError:
-    # Allows offline/synthetic regression tests to run in minimal environments.
-    # Live data requests fail fast with an actionable dependency message.
-    yf = None
 
 warnings.filterwarnings("ignore")
 pd.set_option("display.width", 160)
+log = logging.getLogger(__name__)
 
 CONFIG = {
     "history_years": 10,   # rolling window kept continuous by history_window()/refresh_history()
@@ -43,12 +41,9 @@ CONFIG = {
 }
 
 
-BENCHMARK_TICKERS = {
-    "NIFTY50": "^NSEI",
-    "NIFTY100": "^CNX100",
-    "TOP250": "^NSEI",   # no direct broad index proxy fetched by default — documented limitation, see Section Z
-    "TOP500": "^NSEI",
-}
+MARKET_SOURCE = "Dhan"
+BENCHMARK_SYMBOLS = {"NIFTY50": "NIFTY50", "NIFTY100": "NIFTY100",
+                     "TOP250": "NIFTY50", "TOP500": "NIFTY50"}
 
 os.makedirs(CONFIG["cache_dir"], exist_ok=True)
 os.makedirs(CONFIG["universe_dir"], exist_ok=True)
@@ -67,9 +62,6 @@ def data_version():
     return _DATA_VERSION
 
 
-YF_REFRESH_SECONDS = 3600   # a cached Yahoo series is not re-checked more often than this
-
-
 def history_window(today=None) -> tuple:
     """(start, end) of the rolling history the backtester is served: the last
     CONFIG["history_years"] years up to today. Computed per call, so a long-running server
@@ -77,121 +69,6 @@ def history_window(today=None) -> tuple:
     end = pd.Timestamp(today or datetime.today()).normalize()
     start = end - pd.DateOffset(years=CONFIG["history_years"])
     return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
-
-
-# --- Exported from notebook cell 5 ---
-
-
-def to_yf_ticker(ticker: str) -> str:
-    t = ticker.strip().upper()
-    if not t.endswith(".NS") and not t.endswith(".BO") and not t.startswith("^"):
-        t = t + ".NS"
-    return t
-
-
-def _cache_path(ticker: str) -> str:
-    safe = ticker.replace("/", "_").replace("^", "IDX_")
-    return os.path.join(CONFIG["cache_dir"], f"{safe}.parquet")
-
-
-def _download_yf(yf_ticker: str, start, end) -> pd.DataFrame:
-    """Adjusted daily OHLCV for [start, end] (inclusive), or an empty frame."""
-    exclusive_end = (pd.Timestamp(end).normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    raw = yf.download(yf_ticker, start=pd.Timestamp(start).strftime("%Y-%m-%d"),
-                      end=exclusive_end, progress=False, auto_adjust=True, timeout=10)
-    if raw is None or raw.empty:
-        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw.columns = raw.columns.get_level_values(0)
-    raw = raw.rename(columns={"Open": "open", "High": "high", "Low": "low",
-                               "Close": "close", "Volume": "volume"})
-    raw = raw[["open", "high", "low", "close", "volume"]]
-    raw.index.name = "date"
-    return raw
-
-
-def _top_up(yf_ticker: str, cached: pd.DataFrame, end):
-    """Append the days after the cache's last row. Prices are split/dividend adjusted, so a
-    corporate action since the last download rewrites old history; the overlap with the cached
-    tail is compared and None is returned (caller re-downloads everything) if it moved."""
-    new = _download_yf(yf_ticker, cached.index.max() - pd.Timedelta(days=7), end)
-    if new.empty:
-        return cached
-    overlap = new.index.intersection(cached.index)
-    if len(overlap) and not np.allclose(new.loc[overlap, "close"], cached.loc[overlap, "close"], rtol=1e-3):
-        return None
-    return pd.concat([cached[cached.index < new.index.min()], new])
-
-
-def fetch_ohlcv_single(ticker: str, start: str, end: str, force_refresh: bool = False) -> pd.DataFrame:
-    if yf is None:
-        raise RuntimeError("Live OHLCV fetching requires yfinance. Install dependencies from requirements.txt.")
-    if not (importlib.util.find_spec("pyarrow") or importlib.util.find_spec("fastparquet")):
-        raise RuntimeError("OHLCV parquet caching requires pyarrow or fastparquet. Install dependencies from requirements.txt.")
-    yf_ticker = to_yf_ticker(ticker)
-    path = _cache_path(yf_ticker)
-
-    if os.path.exists(path) and not force_refresh:
-        cached = pd.read_parquet(path)
-        cached.index = pd.to_datetime(cached.index)
-        if not cached.empty and cached.index.min() <= pd.offsets.BDay().rollforward(pd.Timestamp(start).normalize()):
-            if (cached.index.max() >= pd.offsets.BDay().rollback(pd.Timestamp(end).normalize())
-                    or time.time() - os.path.getmtime(path) < YF_REFRESH_SECONDS):
-                return cached.loc[start:end]
-            topped = _top_up(yf_ticker, cached, end)
-            if topped is not None:
-                if len(topped) != len(cached):
-                    topped.to_parquet(path)
-                    bump_data_version()
-                else:
-                    os.utime(path)          # nothing newer exists yet: don't ask again for a while
-                return topped.loc[start:end]
-
-    raw = _download_yf(yf_ticker, start, end)
-    if raw.empty:
-        return raw
-    raw.to_parquet(path)
-    return raw.loc[start:end]
-
-
-def get_ohlcv(tickers, start: str = None, end: str = None, force_refresh: bool = False, progress=None) -> dict:
-    window_start, window_end = history_window()
-    start, end = start or window_start, end or window_end
-
-    per_ticker = {}
-    tickers = list(tickers)
-    for index, t in enumerate(tickers):
-        if progress:
-            progress(f"Loading market data ({index + 1}/{len(tickers)})")
-        try:
-            df = fetch_ohlcv_single(t, start, end, force_refresh=force_refresh)
-            if not df.empty:
-                per_ticker[t] = df
-        except Exception as e:
-            print(f"[get_ohlcv] failed for {t}: {e}")
-
-    if not per_ticker:
-        raise RuntimeError("No data fetched for any ticker in the requested universe.")
-
-    fields = {}
-    for col in ["open", "high", "low", "close", "volume"]:
-        wide = pd.DataFrame({t: df[col] for t, df in per_ticker.items()}).sort_index()
-        fields[col] = wide
-    if force_refresh:
-        bump_data_version()
-    return fields
-
-
-def fetch_benchmark(universe_name: str, dates: pd.DatetimeIndex) -> pd.Series:
-    """Real index level (not a synthetic equal-weight proxy) via the mapped
-    ^NSEI / ^CNX100 yfinance ticker, reindexed to the working date grid."""
-    ticker = BENCHMARK_TICKERS.get(universe_name.upper())
-    if ticker is None:
-        return None
-    df = fetch_ohlcv_single(ticker, str(dates.min().date()), str(dates.max().date()))
-    if df.empty:
-        return None
-    return df["close"].reindex(dates)
 
 
 # --- Exported from notebook cell 7 ---
@@ -309,7 +186,7 @@ def get_universe(name: str, close: pd.DataFrame, market_cap: pd.DataFrame = None
          happens.
       3. survivorship-free -- the candidate pool itself includes securities
          that have since been delisted. This notebook never achieves this:
-         yfinance only exposes currently-listed tickers, so
+         the available universe only includes currently listed tickers, so
          survivorship_bias_risk is True for every universe here.
     """
     name = name.upper()
@@ -344,10 +221,10 @@ def get_universe(name: str, close: pd.DataFrame, market_cap: pd.DataFrame = None
             "notes": "Historical re-ranking: YES -- membership is recomputed at each rebalance from "
                      "that date's own market cap, not frozen to today's top-N. Point-in-time: NO -- "
                      "the market cap used is historical CLOSE multiplied by CURRENTLY retrieved shares "
-                     "outstanding (yfinance has no historical share-count history), so a stock's "
+                     "outstanding supplied by the caller, so a stock's "
                      "ranking in 2019 can be distorted by a 2024 share count (buybacks, splits, "
                      "issuance). Survivorship-free: NO -- the candidate pool only contains tickers "
-                     "yfinance still lists today, so anything delisted during the backtest window is "
+                     "that are still listed today, so anything delisted during the backtest window is "
                      "absent from the pool in every period, not just at the end.",
         }
         return mask, meta
@@ -358,19 +235,6 @@ def get_universe_mask(name: str, close: pd.DataFrame, market_cap: pd.DataFrame =
     """Backward-compatible wrapper around get_universe() -- kept from v1's interface."""
     mask, _ = get_universe(name, close, market_cap)
     return mask
-
-
-def fetch_shares_outstanding(tickers) -> dict:
-    out = {}
-    for t in tickers:
-        try:
-            info = yf.Ticker(to_yf_ticker(t)).fast_info
-            shares = getattr(info, "shares", None) or info.get("shares", None)
-            if shares:
-                out[t] = shares
-        except Exception as e:
-            print(f"[shares_outstanding] failed for {t}: {e}")
-    return out
 
 
 def build_market_cap_matrix(close: pd.DataFrame, shares_outstanding: dict) -> pd.DataFrame:
@@ -522,7 +386,7 @@ def compute_features(ohlcv: dict) -> dict:
 
 
 # ===========================================================================
-# Dhan (DhanHQ v2) data: intraday-derived, futures, options and scrip-master fields
+# DhanHQ v2 daily candles, optional datasets and instrument mappings
 #
 # Enabled only when DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN are set (or configure_dhan()
 # is called). Without credentials none of these fields exist or are advertised.
@@ -539,10 +403,35 @@ DHAN_INTRADAY_INTERVAL = "5"        # minutes; rv_5m / rskew_5m are named for it
 DHAN_OPTION_INTERVAL = "60"
 DHAN_CHUNK_DAYS = {"daily": 1000, "intraday": 90, "options": 30}   # per-request date span
 DHAN_DATASETS = ("master", "intraday", "futures", "options")
-DHAN_MAX_GAP_DAYS = 2      # up to this many missing trading days in a row are bridged with the last Dhan value
-DHAN_FALLBACK_AFTER = 3    # this many or more missing days in a row: price/volume fields switch to Yahoo
 DHAN_REFRESH_SECONDS = 3600  # a ticker already checked this recently (for this end date) is not re-requested
 _DHAN_OVERRIDE = {}
+DHAN_RETRY_STATUSES = {429, 500, 502, 503, 504}
+DHAN_MAX_ATTEMPTS = 3
+DHAN_MAX_RETRY_DELAY = 15
+
+
+class DhanUnavailable(RuntimeError):
+    """Dhan could not fulfill a historical data request within the retry budget."""
+
+
+class DhanResponseError(ValueError):
+    """Dhan rejected a request or returned unusable chart data."""
+
+
+def _dhan_retry_delay(response, attempt):
+    default = 1.5 * (attempt + 1)
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not value:
+        return default
+    try:
+        seconds = int(value)
+    except ValueError:
+        try:
+            expires = parsedate_to_datetime(value)
+            seconds = (expires - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return default
+    return max(default, seconds)
 
 
 def configure_dhan(client_id: str, access_token: str):
@@ -551,12 +440,21 @@ def configure_dhan(client_id: str, access_token: str):
 
 
 def _dhan_credentials():
-    return (_DHAN_OVERRIDE.get("client_id") or os.environ.get("DHAN_CLIENT_ID", ""),
-            _DHAN_OVERRIDE.get("access_token") or os.environ.get("DHAN_ACCESS_TOKEN", ""))
+    return tuple((_DHAN_OVERRIDE.get(key) or os.environ.get(f"DHAN_{key.upper()}", "")).strip()
+                 for key in ("client_id", "access_token"))
 
 
 def dhan_enabled() -> bool:
     return all(_dhan_credentials())
+
+
+@contextmanager
+def _dhan_client():
+    credentials = _dhan_credentials()
+    if not all(credentials):
+        raise RuntimeError("Set DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN to load Dhan market data.")
+    with DhanClient(*credentials) as client:
+        yield client
 
 
 def dhan_datasets() -> tuple:
@@ -571,28 +469,61 @@ class DhanClient:
 
     def __init__(self, client_id: str, access_token: str, transport=None):
         self.http = httpx.Client(
-            base_url=DHAN_BASE_URL, timeout=30, transport=transport,
-            headers={"Content-Type": "application/json", "access-token": access_token,
+            base_url=DHAN_BASE_URL, timeout=httpx.Timeout(30, connect=8), transport=transport,
+            headers={"Content-Type": "application/json", "Accept": "application/json", "access-token": access_token,
                      "client-id": client_id})
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.http.close()
+
     def _post(self, path: str, payload: dict, pause: float = 0.35) -> dict:
-        for attempt in range(3):
-            resp = self.http.post(path, json=payload)
-            if resp.status_code in (401, 403):
-                raise PermissionError(f"Dhan rejected the credentials (HTTP {resp.status_code}) - "
-                                      f"check DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN (access tokens expire).")
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
+        for attempt in range(DHAN_MAX_ATTEMPTS):
+            try:
+                response = self.http.post(path, json=payload)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as error:
+                if attempt + 1 == DHAN_MAX_ATTEMPTS:
+                    raise DhanUnavailable("Dhan could not be reached after retries. Try the backtest again shortly.") from error
+                time.sleep(_dhan_retry_delay(None, attempt))
                 continue
-            resp.raise_for_status()
-            break
-        time.sleep(pause)  # stay under Dhan's data-API rate limit
-        return resp.json()
+            if response.status_code not in DHAN_RETRY_STATUSES:
+                return self._chart_response(path, response, pause)
+            delay = _dhan_retry_delay(response, attempt)
+            if attempt + 1 == DHAN_MAX_ATTEMPTS or delay > DHAN_MAX_RETRY_DELAY:
+                raise DhanUnavailable(f"Dhan is temporarily unavailable (HTTP {response.status_code}). Try again shortly.")
+            time.sleep(delay)
+
+    @staticmethod
+    def _chart_response(path, response, pause):
+        status = response.status_code
+        if status in (401, 403):
+            raise PermissionError(f"Dhan rejected the request (HTTP {status}). "
+                                  "Check the client ID, access token expiry and Historical Data API access.")
+        time.sleep(pause)
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if status in (400, 404) and isinstance(body, dict):
+            message = str(body.get("errorMessage", "")).casefold()
+            # Dhan uses DH-907 for historical ranges with no candles, including pre-listing chunks.
+            if (path == "/charts/historical" and body.get("errorCode") == "DH-907"
+                    or message.startswith(("no data", "no historical data", "no records"))):
+                return {}
+        if not response.is_success:
+            raise DhanResponseError(f"Dhan did not accept the historical data request (HTTP {status}).")
+        if not isinstance(body, dict):
+            raise DhanResponseError("Dhan returned an invalid historical data response.")
+        return body
 
     def daily(self, security_id, segment, instrument, start, end, oi=False, expiry_code=0):
         raw = self._post("/charts/historical", {
             "securityId": str(security_id), "exchangeSegment": segment, "instrument": instrument,
             "expiryCode": expiry_code, "oi": oi, "fromDate": start, "toDate": end})  # toDate is exclusive
+        if raw and "timestamp" not in raw:
+            raise DhanResponseError("Dhan returned an invalid daily candle response.")
         return _dhan_frame(raw)
 
     def intraday(self, security_id, segment, instrument, start, end):
@@ -616,8 +547,11 @@ def _dhan_frame(raw) -> pd.DataFrame:
     """Column-oriented Dhan payload -> DataFrame with an IST `timestamp` column."""
     if not isinstance(raw, dict) or "timestamp" not in raw:
         return pd.DataFrame()
-    df = pd.DataFrame(raw)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+    try:
+        df = pd.DataFrame(raw)
+        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+    except (ValueError, TypeError, OverflowError) as error:
+        raise DhanResponseError("Dhan returned malformed chart data.") from error
     return df.sort_values("timestamp").reset_index(drop=True)
 
 
@@ -637,6 +571,20 @@ def _chunks(start, end, days: int):
 def _fetch_all(call, start, end, days):
     frames = [f for f in (call(a, b) for a, b in _chunks(start, end, days)) if not f.empty]
     return pd.concat(frames).drop_duplicates("timestamp") if frames else pd.DataFrame()
+
+
+def _fetch_daily_ohlcv(client, security_id, segment, instrument, start, end):
+    bars = _fetch_all(lambda a, b: client.daily(security_id, segment, instrument, a, b),
+                      start, end, DHAN_CHUNK_DAYS["daily"])
+    if bars.empty:
+        return bars
+    daily = bars.assign(date=_session_date(bars)).drop_duplicates("date", keep="last").set_index("date")
+    if not set(NATIVE_FIELDS[:4]).issubset(daily):
+        raise ValueError("Dhan returned a daily candle payload without OHLC prices.")
+    daily = daily.reindex(columns=NATIVE_FIELDS).apply(pd.to_numeric, errors="coerce")
+    daily = daily.where(np.isfinite(daily))
+    daily = daily.where(daily.gt(0) | (daily.columns == "volume"))
+    return daily.loc[start:end].dropna(subset=NATIVE_FIELDS[:4], how="all")
 
 
 # --- Raw collapses: API bars -> one row per session date -------------------------------
@@ -689,11 +637,8 @@ def _fetch_futures(client, info, start, end):
     def series(segment, instrument, expiry, oi):
         return _fetch_all(lambda a, b: client.daily(info["equity_id"], segment, instrument, a, b, oi, expiry),
                           start, end, DHAN_CHUNK_DAYS["daily"])
-    spot, cur, nxt = (series("NSE_EQ", "EQUITY", 0, False),
-                      series("NSE_FNO", "FUTSTK", 0, True),
-                      series("NSE_FNO", "FUTSTK", 1, True))
+    cur, nxt = (series("NSE_FNO", "FUTSTK", 0, True), series("NSE_FNO", "FUTSTK", 1, True))
     out = pd.DataFrame({
-        "dhan_close": _daily_series(spot, "close"),
         "fut_close": _daily_series(cur, "close"), "fut_volume": _daily_series(cur, "volume"),
         "fut_oi": _daily_series(cur, "open_interest"),
         "fut_close_next": _daily_series(nxt, "close"), "fut_oi_next": _daily_series(nxt, "open_interest"),
@@ -745,49 +690,88 @@ def _dhan_cache_paths(dataset: str, ticker: str):
     return base + ".parquet", base + ".json"
 
 
+@contextmanager
+def _atomic_cache_file(destination):
+    with tempfile.TemporaryDirectory(dir=Path(destination).parent) as folder:
+        staged = Path(folder) / Path(destination).name
+        yield staged
+        os.replace(staged, destination)
+
+
+def _read_dhan_cache(parquet, legacy_metadata):
+    """Read a self-contained cache, including snapshots written by earlier versions."""
+    try:
+        frame = pd.read_parquet(parquet) if os.path.exists(parquet) else pd.DataFrame()
+        metadata = frame.attrs.pop("dhan_cache", None)
+        if metadata is None and os.path.exists(legacy_metadata):
+            with open(legacy_metadata) as file:
+                metadata = json.load(file)
+        if metadata is not None:
+            pd.Timestamp(metadata["start"])
+            pd.Timestamp(metadata.get("checked_end", "1900-01-01"))
+            float(metadata.get("checked", 0))
+        if not frame.empty and not isinstance(frame.index, pd.DatetimeIndex):
+            raise ValueError("Dhan cache index must contain trading dates.")
+        return frame, metadata
+    except (OSError, ValueError, TypeError, KeyError):
+        log.warning("Ignoring unreadable Dhan cache %s", Path(parquet).name)
+        return pd.DataFrame(), None
+
+
 class _DhanSkipped(Exception):
     """Raised by the fetch guard once Dhan has rejected the token in this run (cache-only from then on)."""
 
 
-def _dhan_cached(dataset, ticker, start, end, fetch) -> pd.DataFrame:
+def _dhan_cached(dataset, ticker, start, end, fetch, *, strict=False, force_refresh=False) -> pd.DataFrame:
     """Daily rows for start..end from the per-ticker cache, downloading only what it lacks, so
     a rolling 10-year window costs one small request per day (the front day just falls out of
     the slice). If the download fails the cached rows are returned as they are and
-    complete_dhan_fields decides how to treat the gap. The recorded coverage ends at the last
-    day that actually has data, so days Dhan was missing are retried on the next run; a ticker
-    with no data at all is recorded as covered and not re-requested."""
+    optional fields can be assembled from the available data. Required daily data raises
+    the provider error when a requested refresh fails. A short freshness window avoids
+    repeatedly fetching empty ranges such as weekends."""
     parquet, meta_path = _dhan_cache_paths(dataset, ticker)
-    have, from_, covered_from, recent = pd.DataFrame(), pd.Timestamp(start), start, False
-    if os.path.exists(meta_path):
-        with open(meta_path) as fh:
-            meta = json.load(fh)
-        if pd.Timestamp(meta["start"]) <= pd.Timestamp(start):
-            if os.path.exists(parquet):
-                have = pd.read_parquet(parquet)
-            from_ = max(pd.Timestamp(start), pd.Timestamp(meta["end"]))
-            covered_from = meta["start"]
-            # Last data day is behind `end` (weekend, today's bar not out): don't ask again every run.
-            recent = (time.time() - meta.get("checked", 0) < DHAN_REFRESH_SECONDS
-                      and pd.Timestamp(end) <= pd.Timestamp(meta.get("checked_end", "1900-01-01")))
+    have, metadata = _read_dhan_cache(parquet, meta_path)
+    requested_start, requested_end = pd.Timestamp(start), pd.Timestamp(end)
+    fetch_start, fetch_end, covered_from = requested_start, requested_end, start
+    if metadata is not None:
+        cached_start = pd.Timestamp(metadata["start"])
+        if cached_start <= requested_start:
+            covered_from = metadata["start"]
+        elif not have.empty:
+            # Backfill through the start of the cache, even for disjoint older requests.
+            fetch_end = max(requested_end, cached_start - pd.Timedelta(days=1))
+        if cached_start <= requested_start and not force_refresh:
+            recent = (time.time() - float(metadata.get("checked", 0)) < DHAN_REFRESH_SECONDS
+                      and requested_end <= pd.Timestamp(metadata.get("checked_end", "1900-01-01")))
+            if recent or (not have.empty and requested_end <= have.index.max()):
+                return have.loc[start:end]
+            if not have.empty:
+                fetch_start = have.index.max()
     df = have
-    if from_ < pd.Timestamp(end) and not recent:
+    if fetch_start <= fetch_end:
         try:
-            new = fetch(from_.strftime("%Y-%m-%d"), end)
+            fetched_end = fetch_end.date().isoformat()
+            new = fetch(fetch_start.date().isoformat(), fetched_end)
         except _DhanSkipped:
             new = None
         except Exception as e:
+            if strict:
+                raise
             print(f"[dhan] {dataset} refresh failed for {ticker}; using cached rows: {e}")
             new = None
         if new is not None:
-            df = pd.concat([have, new]) if not have.empty else new
+            df = pd.concat([have, new]) if not have.empty else new.copy()
             if not df.empty:
                 df.index = pd.to_datetime(df.index)
                 df = df[~df.index.duplicated(keep="last")].sort_index()
-                df.to_parquet(parquet)
-            covered_end = min(df.index.max(), pd.Timestamp(end)).strftime("%Y-%m-%d") if not df.empty else end
-            with open(meta_path, "w") as fh:
-                json.dump({"start": covered_from, "end": covered_end,
-                           "checked": time.time(), "checked_end": end}, fh)
+            df.attrs["dhan_cache"] = {"start": covered_from, "checked": time.time(), "checked_end": fetched_end}
+            try:
+                with _atomic_cache_file(parquet) as staged:
+                    df.to_parquet(staged)
+            except OSError:
+                log.warning("Could not write Dhan cache %s", Path(parquet).name, exc_info=True)
+            finally:
+                df.attrs.pop("dhan_cache", None)
             if not df.equals(have):
                 bump_data_version()
     if df.empty:
@@ -801,26 +785,52 @@ def _dhan_cached(dataset, ticker, start, end, fetch) -> pd.DataFrame:
 _MASTER_COLS = {"EXCH_ID", "SEGMENT", "SECURITY_ID", "INSTRUMENT", "UNDERLYING_SECURITY_ID",
                 "UNDERLYING_SYMBOL", "DISPLAY_NAME", "SYMBOL_NAME", "SERIES", "LOT_SIZE",
                 "SM_EXPIRY_DATE", "TICK_SIZE", "SM_FREEZE_QTY", "MTF_LEVERAGE"}
+_MASTER_REQUIRED = {"EXCH_ID", "SEGMENT", "SECURITY_ID", "INSTRUMENT", "UNDERLYING_SYMBOL", "SERIES", "SM_EXPIRY_DATE"}
+
+
+def _read_scrip_master(source):
+    raw = pd.read_csv(source, usecols=lambda col: col in _MASTER_COLS, low_memory=False)
+    if not _MASTER_REQUIRED.issubset(raw):
+        raise ValueError("Dhan returned an incomplete instrument master.")
+    raw = raw[(raw["EXCH_ID"] == "NSE") & raw["INSTRUMENT"].isin(["EQUITY", "FUTSTK", "INDEX"])]
+    if raw.empty:
+        raise ValueError("Dhan's instrument master contains no NSE instrument mappings.")
+    return raw
 
 
 def load_scrip_master() -> pd.DataFrame:
-    """NSE equity + stock-futures rows of Dhan's scrip master. One small dated snapshot is
-    kept per day, which slowly builds the point-in-time history Dhan does not publish."""
+    """Cache a daily snapshot of the NSE equity, futures and index instrument mappings."""
     folder = os.path.join(CONFIG["cache_dir"], "dhan")
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, f"scrip_master_{datetime.today():%Y%m%d}.csv")
-    if not os.path.exists(path):
+    path = os.path.join(folder, f"scrip_master_v2_{datetime.today():%Y%m%d}.csv")
+    if os.path.exists(path):
         try:
-            raw = pd.read_csv(DHAN_SCRIP_MASTER_URL, usecols=lambda c: c in _MASTER_COLS, low_memory=False)
-            raw = raw[(raw["EXCH_ID"] == "NSE") & raw["INSTRUMENT"].isin(["EQUITY", "FUTSTK"])]
-            raw.to_csv(path, index=False)
-        except Exception as e:
-            older = sorted(glob.glob(os.path.join(folder, "scrip_master_*.csv")))
-            if not older:
-                raise
-            print(f"[dhan] scrip master download failed ({e}); using {os.path.basename(older[-1])}")
-            path = older[-1]
-    return pd.read_csv(path, low_memory=False)
+            return _read_scrip_master(path)
+        except (OSError, ValueError):
+            log.warning("Ignoring unreadable Dhan instrument master snapshot %s", Path(path).name)
+    try:
+        with httpx.stream("GET", DHAN_SCRIP_MASTER_URL, follow_redirects=True,
+                          timeout=httpx.Timeout(30, connect=8)) as response, tempfile.TemporaryFile() as download:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                download.write(chunk)
+            download.seek(0)
+            raw = _read_scrip_master(download)
+    except (httpx.HTTPError, OSError, ValueError) as error:
+        for older in sorted(glob.glob(os.path.join(folder, "scrip_master_v2_*.csv")), reverse=True):
+            try:
+                raw = _read_scrip_master(older)
+            except (OSError, ValueError):
+                continue
+            log.warning("Dhan instrument master unavailable, using %s", Path(older).name)
+            return raw
+        raise DhanUnavailable("Dhan's instrument master could not be loaded from images.dhan.co.") from error
+    try:
+        with _atomic_cache_file(path) as staged:
+            raw.to_csv(staged, index=False)
+    except OSError:
+        log.warning("Could not cache the Dhan instrument master", exc_info=True)
+    return raw
 
 
 def resolve_dhan_instruments(master: pd.DataFrame, tickers, today=None) -> dict:
@@ -828,13 +838,16 @@ def resolve_dhan_instruments(master: pd.DataFrame, tickers, today=None) -> dict:
     NSE EQ row are omitted. Lot size and freeze quantity come from the nearest stock future."""
     today = pd.Timestamp(today or datetime.today()).normalize()
     symbol = master["UNDERLYING_SYMBOL"].astype(str).str.upper().str.strip()
+    equity_symbol = symbol
+    if "SYMBOL_NAME" in master:
+        equity_symbol = master["SYMBOL_NAME"].fillna("").str.upper().str.strip().str.removesuffix("-EQ")
     eq = master[(master["INSTRUMENT"] == "EQUITY") & (master["SEGMENT"] == "E")
                 & (master["SERIES"].astype(str).str.upper() == "EQ")]
     fut = master[master["INSTRUMENT"] == "FUTSTK"].assign(_exp=lambda d: pd.to_datetime(d["SM_EXPIRY_DATE"], errors="coerce"))
     fut = fut[fut["_exp"] >= today].sort_values("_exp")
     out = {}
     for t in tickers:
-        rows = eq[symbol.loc[eq.index] == t.upper()]
+        rows = eq[(symbol.loc[eq.index] == t.upper()) | (equity_symbol.loc[eq.index] == t.upper())]
         if rows.empty:
             continue
         row = rows.iloc[0]
@@ -845,6 +858,72 @@ def resolve_dhan_instruments(master: pd.DataFrame, tickers, today=None) -> dict:
                   "lot_size": None if f is None else f.get("LOT_SIZE"),
                   "freeze_qty": None if f is None else f.get("SM_FREEZE_QTY")}
     return out
+
+
+def _resolve_dhan_index(master, index_symbol):
+    indices = master[master["INSTRUMENT"] == "INDEX"]
+    names = indices.reindex(columns=["SYMBOL_NAME", "DISPLAY_NAME", "UNDERLYING_SYMBOL"])
+    matches = names.apply(lambda col: col.astype("string").str.upper().str.replace(r"[^A-Z0-9]", "", regex=True))
+    ids = indices.loc[matches.eq(index_symbol).any(axis=1), "SECURITY_ID"].dropna().unique()
+    if len(ids) != 1:
+        raise RuntimeError(f"Dhan's scrip master does not uniquely identify index {index_symbol}.")
+    return int(ids[0])
+
+
+def _daily_candles(client, security_id, segment, instrument, start, end, force_refresh=False):
+    return _dhan_cached(
+        "daily", f"{segment}_{security_id}", start, end,
+        lambda a, b: _fetch_daily_ohlcv(client, security_id, segment, instrument, a, b),
+        strict=True, force_refresh=force_refresh,
+    )
+
+
+def fetch_ohlcv_single(ticker, start, end, force_refresh=False) -> pd.DataFrame:
+    """Dhan NSE equity candles over inclusive dates."""
+    with _dhan_client() as client:
+        info = resolve_dhan_instruments(load_scrip_master(), [ticker]).get(ticker)
+        if info is None:
+            return pd.DataFrame(columns=NATIVE_FIELDS)
+        return _daily_candles(client, info["equity_id"], "NSE_EQ", "EQUITY", start, end, force_refresh)
+
+
+def get_ohlcv(tickers, start=None, end=None, force_refresh=False, progress=None) -> dict:
+    window_start, window_end = history_window()
+    start, end = start or window_start, end or window_end
+    tickers = list(dict.fromkeys(tickers))
+    per_ticker = {}
+    with _dhan_client() as client:
+        info = resolve_dhan_instruments(load_scrip_master(), tickers)
+        for index, ticker in enumerate(tickers):
+            if progress:
+                progress(f"Loading Dhan daily prices ({index + 1}/{len(tickers)})")
+            if ticker in info:
+                frame = _daily_candles(client, info[ticker]["equity_id"], "NSE_EQ", "EQUITY",
+                                       start, end, force_refresh)
+                if not frame.empty:
+                    per_ticker[ticker] = frame
+    if not per_ticker:
+        raise RuntimeError("Dhan returned no daily prices for the requested universe and dates.")
+    return {
+        col: pd.DataFrame({ticker: frame[col] for ticker, frame in per_ticker.items()})
+        .sort_index().reindex(columns=tickers)
+        for col in NATIVE_FIELDS
+    }
+
+
+def fetch_benchmark_ohlcv(universe, start, end) -> pd.DataFrame:
+    """Dhan index candles for the configured benchmark."""
+    symbol = BENCHMARK_SYMBOLS.get(str(universe).upper())
+    if symbol is None:
+        return pd.DataFrame(columns=NATIVE_FIELDS)
+    with _dhan_client() as client:
+        security_id = _resolve_dhan_index(load_scrip_master(), symbol)
+        return _daily_candles(client, security_id, "IDX_I", "INDEX", start, end)
+
+
+def fetch_benchmark(universe, dates, price_field="close") -> pd.Series | None:
+    frame = fetch_benchmark_ohlcv(universe, dates.min().date().isoformat(), dates.max().date().isoformat())
+    return None if frame.empty else frame[price_field].reindex(dates)
 
 
 # --- Raw field catalog (name -> meaning), grouped by the dataset that produces it --------
@@ -870,7 +949,7 @@ DHAN_RAW_FIELDS = {
         "rskew_5m": "Realized skewness of 5-minute returns within the day.",
     },
     "futures": {
-        "dhan_close": "Dhan's daily equity close (same price scale as the fut_* fields; may differ from adjusted `close`).",
+        "dhan_close": "Alias of the Dhan daily equity close used for futures basis.",
         "fut_close": "Current-month stock-future close.",
         "fut_volume": "Current-month stock-future volume.",
         "fut_oi": "Current-month stock-future open interest.",
@@ -949,8 +1028,8 @@ ENGINEERED_FIELDS = (
 
 
 def _core_docs() -> dict:
-    docs = {"open": "Adjusted daily open.", "high": "Adjusted daily high.", "low": "Adjusted daily low.",
-            "close": "Adjusted daily close.", "volume": "Daily share volume.",
+    docs = {"open": "Dhan daily open.", "high": "Dhan daily high.", "low": "Dhan daily low.",
+            "close": "Dhan daily close.", "volume": "Dhan daily share volume.",
             "rsi_7": "7-day RSI.", "rsi_14": "14-day RSI.", "atr_14": "14-day average true range (price units).",
             "macd": "MACD line minus signal line (12/26/9)."}
     for w in (5, 20, 60):
@@ -984,14 +1063,17 @@ def field_catalog() -> dict:
 
 # --- Assembly --------------------------------------------------------------------------
 
-def get_dhan_fields(tickers, dates: pd.DatetimeIndex, progress=None, client=None, status: dict = None) -> dict:
+def get_dhan_fields(tickers, dates: pd.DatetimeIndex, progress=None, client=None, status: dict = None,
+                    datasets=None) -> dict:
     """Raw Dhan matrices (date x ticker, aligned to `dates`) as far as Dhan and the cache can
     serve them. A ticker or dataset that fails is simply missing here. Once the token is
     rejected or Dhan cannot be reached, the rest of the run is served from the cache without
     further requests, and `status["problem"]` says why."""
     if client is None:
-        client = DhanClient(*_dhan_credentials())
-    datasets = dhan_datasets()
+        with _dhan_client() as client:
+            return get_dhan_fields(tickers, dates, progress, client, status, datasets)
+    if datasets is None:
+        datasets = dhan_datasets()
     start, end = str(dates.min().date()), str(dates.max().date())
     tickers = list(tickers)
     per = {name: {} for name in _DHAN_FETCHERS}
@@ -1004,9 +1086,9 @@ def get_dhan_fields(tickers, dates: pd.DatetimeIndex, progress=None, client=None
                 raise _DhanSkipped()
             try:
                 return _DHAN_FETCHERS[name](client, info[t], a, b)
-            except (PermissionError, httpx.TransportError) as e:
+            except (PermissionError, DhanUnavailable, httpx.TransportError) as e:
                 rejected.append(e)
-                problem = str(e) if isinstance(e, PermissionError) else f"Dhan could not be reached ({type(e).__name__})."
+                problem = str(e) if isinstance(e, (PermissionError, DhanUnavailable)) else "Dhan could not be reached."
                 if status is not None:
                     status["problem"] = problem
                 print(f"[dhan] {problem} Serving cached data only for the rest of this run.")
@@ -1045,110 +1127,73 @@ def compute_dhan_features(fields: dict) -> dict:
             if all(n in fields for n in needs)}
 
 
-def _yahoo_equivalents(ohlcv: dict) -> dict:
-    """Raw Dhan fields that Yahoo data can stand in for. Yahoo prices are split/dividend
-    adjusted and the VWAP is the (H+L+C)/3 approximation, so these are a stopgap, not a match."""
-    return {"intraday_open": ohlcv["open"], "intraday_close": ohlcv["close"], "dhan_close": ohlcv["close"],
-            "intraday_volume": ohlcv["volume"], "vwap": (ohlcv["high"] + ohlcv["low"] + ohlcv["close"]) / 3}
+def _expression_fields(expression):
+    if expression is None:
+        return None
+    try:
+        names = {node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name)}
+    except SyntaxError:
+        return None
+    return names | {raw for name in names if name in DHAN_ENGINEERED for raw in DHAN_ENGINEERED[name][0]}
 
 
-def _nan_runs(m: pd.DataFrame) -> pd.DataFrame:
-    """Length of the run of consecutive NaN rows each NaN cell belongs to (0 for non-NaN)."""
-    def run(col):
-        v = col.to_numpy()
-        group = np.cumsum(np.r_[True, v[1:] != v[:-1]])
-        size = pd.Series(v).groupby(group).transform("size").to_numpy()
-        return pd.Series(np.where(v, size, 0), index=col.index)
-    return m.isna().apply(run)
-
-
-def complete_dhan_fields(raw: dict, ohlcv: dict, status: dict = None) -> dict:
-    """Turn whatever Dhan served into a full set of matrices, one per field the catalog advertises.
-    - a run of 1..DHAN_MAX_GAP_DAYS missing trading days (today's bar not out yet, a one-day
-      hole) is bridged with the last Dhan value; a gap at the very front of the window with
-      nothing before it stays NaN
-    - a run of DHAN_FALLBACK_AFTER or more missing days is replaced by Yahoo data for the fields
-      Yahoo can supply (price, volume, VWAP approximation); other fields stay NaN there
-    - a field Dhan supplied nothing for becomes an all-NaN matrix (or all-Yahoo, if it has an
-      equivalent), so an expression using it evaluates instead of failing.
-    When `status` is given, each field that took Yahoo values is appended to status["yahoo"]."""
-    nan = pd.DataFrame(np.nan, index=ohlcv["close"].index, columns=ohlcv["close"].columns)
-    yahoo = _yahoo_equivalents(ohlcv)
-    out = {}
-    for dataset in dhan_datasets():
-        for name in DHAN_RAW_FIELDS[dataset]:
-            m = raw.get(name, nan)
-            if dataset != "master":
-                run = _nan_runs(m)
-                m = m.where(~(m.isna() & (run <= DHAN_MAX_GAP_DAYS)), m.ffill())
-                if name in yahoo:
-                    fill = m.isna() & (run >= DHAN_FALLBACK_AFTER) & yahoo[name].notna()
-                    if status is not None and fill.any().any():
-                        days = fill.index[fill.any(axis=1)]
-                        status["yahoo"].append({"field": name, "first": str(days[0].date()), "last": str(days[-1].date()),
-                                                "tickers": int(fill.any(axis=0).sum())})
-                    m = m.mask(fill, yahoo[name])
-            out[name] = m
-    return out
-
-
-def build_fields(ohlcv: dict, tickers, include_external_scores: bool = True, progress=None, status: dict = None) -> dict:
-    """The one place the tester gets its field matrices from: OHLCV, engineered
-    indicators, Dhan raw + engineered fields (if enabled), external score CSVs.
-    If `status` is given and Dhan is enabled, status["dhan"] describes where Dhan data was
-    missing (see data_notices)."""
-    fields = dict(compute_features(ohlcv))
-    fields.update(ohlcv)
-    dates, columns = ohlcv["close"].index, list(ohlcv["close"].columns)
+def build_fields(ohlcv: dict, tickers, include_external_scores: bool = True, progress=None,
+                 status: dict = None, expression: str | None = None) -> dict:
+    """Assemble daily indicators and the optional Dhan datasets requested by the expression."""
+    fields = {**compute_features(ohlcv), **ohlcv}
+    close = ohlcv["close"]
+    dates, columns = close.index, list(close.columns)
     if dhan_enabled():
-        dhan = {"problem": None, "yahoo": [], "last_date": str(dates.max().date()), "n_tickers": len(columns)}
-        if status is not None:
+        requested = _expression_fields(expression)
+        enabled = dhan_datasets()
+        names = {name for dataset in enabled for name in DHAN_RAW_FIELDS[dataset]
+                 if requested is None or name in requested}
+        datasets = tuple(dataset for dataset in enabled
+                         if names.intersection(DHAN_RAW_FIELDS[dataset].keys() - {"dhan_close"}))
+        dhan = {"problem": None}
+        if status is not None and names:
             status["dhan"] = dhan
-        try:
-            raw = get_dhan_fields(columns, dates, progress, status=dhan)
-        except Exception as e:
-            print(f"[dhan] could not load Dhan data ({e}); falling back to Yahoo where possible")
-            dhan["problem"] = f"Dhan data could not be loaded ({e})"
-            raw = {}
-        fields.update(complete_dhan_fields(raw, ohlcv, status=dhan))
+        raw = {}
+        if datasets:
+            try:
+                with _dhan_client() as client:
+                    raw = get_dhan_fields(columns, dates, progress, client=client, status=dhan, datasets=datasets)
+            except Exception:
+                dhan["problem"] = "Dhan's optional datasets could not be loaded."
+        if "dhan_close" in names:
+            raw["dhan_close"] = close
+        missing = pd.DataFrame(np.nan, index=dates, columns=columns)
+        fields.update({name: raw.get(name, missing) for name in names})
         fields.update(compute_dhan_features(fields))
+        if status is not None and names and expression is not None:
+            dhan["missing"] = {name: (fields[name].isna() & close.notna()) for name in sorted(names)}
     if include_external_scores:
         fields = register_external_scores(fields, dates, tickers)
     return fields
 
 
 def data_notices(status: dict, expression: str, start: str, end: str) -> list:
-    """User-facing warnings about Yahoo (YF) data standing in for Dhan data, limited to the
-    fields `expression` actually uses (directly or through an engineered Dhan field) and to
-    the backtest window. A gap of up to DHAN_MAX_GAP_DAYS days is bridged silently, so a
-    notice only appears once Dhan has been missing for DHAN_FALLBACK_AFTER days or more.
-    "YF" is spelled that way on purpose: the frontend rewrites "Yahoo Finance" to a generic phrase."""
-    dhan = (status or {}).get("dhan")
-    if not dhan or not dhan["yahoo"]:
-        return []
-    try:
-        names = {n.id for n in ast.walk(ast.parse(expression, mode="eval")) if isinstance(n, ast.Name)}
-        names |= {raw for n in names if n in DHAN_ENGINEERED for raw in DHAN_ENGINEERED[n][0]}
-    except SyntaxError:
-        names = None   # cannot tell which fields are used: warn about all of them
-    used = [e for e in dhan["yahoo"]
-            if (names is None or e["field"] in names) and e["first"] <= end and e["last"] >= start]
+    """Report optional data gaps for the fields and dates used by the strategy."""
+    dhan = (status or {}).get("dhan", {})
+    names = _expression_fields(expression)
+    missing = {name: gaps.loc[start:end] for name, gaps in dhan.get("missing", {}).items()
+               if names is None or name in names}
+    used = {name: gaps for name, gaps in missing.items() if gaps.any().any()}
     if not used:
         return []
-    first, last = max(min(e["first"] for e in used), start), min(max(e["last"] for e in used), end)
-    fields = ", ".join(sorted(e["field"] for e in used))
-    symbols = f"{max(e['tickers'] for e in used)} of {dhan['n_tickers']} symbols"
-    caveat = ("Some mismatches are possible: YF prices are split/dividend adjusted and its VWAP is approximate, "
-              "and Dhan-only futures and options fields have no values on those days.")
-    if end >= dhan["last_date"] and any(e["last"] >= dhan["last_date"] for e in used):
-        why = "Dhan is not connected" if dhan["problem"] else "Dhan has no recent data"
-        return [f"{why}, so YF is the fallback for {fields} from {first} to {last} ({symbols}). {caveat}"]
-    return [f"YF supplied {fields} from {first} to {last} ({symbols}), where Dhan had no data. {caveat}"]
+    sessions = pd.concat([gaps.any(axis=1) for gaps in used.values()], axis=1).any(axis=1)
+    days = sessions.index[sessions]
+    fields = ", ".join(used)
+    notice = f"Dhan had missing data for {fields} between {days[0].date()} and {days[-1].date()}."
+    if dhan.get("problem"):
+        notice += f" {dhan['problem']}"
+    return [notice]
 
 
 def get_data(universe: str, start: str, end: str, *, ohlcv: dict = None, fields: dict = None,
              universe_mask_and_meta: tuple = None, market_cap: pd.DataFrame = None, benchmark: pd.Series = None,
-             include_external_scores: bool = True, progress=None) -> dict:
+             include_external_scores: bool = True, progress=None, expression: str | None = None,
+             benchmark_price_field="close") -> dict:
     """Everything a backtest needs in one call:
     {tickers, ohlcv, fields, mask, universe_meta, benchmark, status}.
     Price history is loaded from at least the start of the rolling window (history_window()),
@@ -1164,14 +1209,15 @@ def get_data(universe: str, start: str, end: str, *, ohlcv: dict = None, fields:
                            if universe_mask_and_meta is None else universe_mask_and_meta)
     if benchmark is None:
         try:
-            benchmark = fetch_benchmark(universe, ohlcv["close"].index)
+            benchmark = fetch_benchmark(universe, ohlcv["close"].index, benchmark_price_field)
         except Exception as e:
             print(f"[benchmark] unavailable: {e}")
     else:
         benchmark = benchmark.reindex(ohlcv["close"].index)
     status = {}
     if fields is None:
-        fields = build_fields(ohlcv, tickers, include_external_scores=include_external_scores, progress=progress, status=status)
+        fields = build_fields(ohlcv, tickers, include_external_scores=include_external_scores,
+                              progress=progress, status=status, expression=expression)
     return {"tickers": tickers, "ohlcv": ohlcv, "fields": fields, "mask": mask, "universe_meta": universe_meta,
             "benchmark": benchmark, "status": status}
 
@@ -1190,14 +1236,8 @@ def field_docs() -> dict:
     return {name: docs.get(name, "") for name in field_names()}
 
 
-def yfinance_available() -> bool:
-    return yf is not None
-
-
 def market_info(universe: str = None) -> dict:
-    """Data source description for the API: Dhan is named only when it is configured."""
-    return {"source": "Dhan + Yahoo Finance" if dhan_enabled() else "Yahoo Finance",
-            "universe": universe or CONFIG["default_universe"]}
+    return {"source": MARKET_SOURCE, "universe": universe or CONFIG["default_universe"]}
 
 
 def data_dirs() -> list:
@@ -1224,16 +1264,14 @@ def history_report(ohlcv: dict, status: dict, start: str, end: str) -> dict:
     last = sessions.max()
     return {"window": {"start": start, "end": end},
             "first": str(sessions.min().date()), "last": str(last.date()),
-            "current": bool(last >= pd.offsets.BDay().rollback(pd.Timestamp(end)) - pd.offsets.BDay(DHAN_MAX_GAP_DAYS)),
+            "current": bool(last >= pd.offsets.BDay().rollback(pd.Timestamp(end)) - pd.offsets.BDay(2)),
             "sessions": int(len(sessions)), "symbols": int(valid.shape[1]),
             "symbols_without_data": empty, "symbols_with_gaps": gaps,
             "dhan": status.get("dhan")}
 
 
 def refresh_history(universe: str = None, progress=None) -> dict:
-    """Bring every cache up to date for the rolling window (Yahoo prices, benchmark, and the
-    Dhan datasets when configured) and report coverage. Cheap to run daily: only the days
-    after each cache's last row are downloaded."""
+    """Refresh the rolling Dhan history and report data coverage."""
     universe = universe or CONFIG["default_universe"]
     start, end = history_window()
     tickers = get_universe_tickers(universe)
@@ -1242,12 +1280,13 @@ def refresh_history(universe: str = None, progress=None) -> dict:
         fetch_benchmark(universe, ohlcv["close"].index)
     except Exception as e:
         print(f"[benchmark] unavailable: {e}")
-    status = {}
-    build_fields(ohlcv, tickers, include_external_scores=False, progress=progress, status=status)
-    return history_report(ohlcv, status, start, end)
+    return history_report(ohlcv, {}, start, end)
 
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).with_name(".env"))
     # Keep the rolling history current (run daily, e.g. from cron):  python data_source.py [NIFTY50]
     import sys
     print(json.dumps(refresh_history(sys.argv[1] if len(sys.argv) > 1 else None, progress=print), indent=2, default=str))
