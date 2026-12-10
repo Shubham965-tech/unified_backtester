@@ -414,6 +414,9 @@ def parse_expression(expr):
     except (SyntaxError, ValueError) as exc:
         raise AlphaExpressionError(f"Invalid alpha expression syntax: {exc}") from exc
     _check_allowed(tree)
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Name) and node.id == "dhan_close":
+            node.id = "close"
     return tree
 
 _ALLOWED_NODES = (

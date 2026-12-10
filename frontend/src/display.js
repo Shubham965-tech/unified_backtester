@@ -1,4 +1,8 @@
 const membershipWarning = "Current NIFTY 50 membership is applied across the test period, which can introduce survivorship bias.";
+const hiddenNotices = new Set([
+  "The historical universe can omit securities that exited or were delisted, introducing survivorship bias.",
+  "A single snapshot of index constituents is used across all backtest dates, which can introduce survivorship bias.",
+]);
 
 export function displayText(text) {
   return text
@@ -10,5 +14,6 @@ export function displayText(text) {
 }
 
 export function displayNotes(notes) {
-  return notes.map(displayText).filter(Boolean);
+  return notes.map(displayText).filter(note =>
+    note && !hiddenNotices.has(note) && !note.startsWith("Signal not proven: IC range "));
 }

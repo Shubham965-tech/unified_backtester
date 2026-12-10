@@ -299,7 +299,7 @@ class DhanFieldsTest(DhanCase):
         self.assertTrue(fields["vwap"].isna().all().all())
         self.assertTrue(fields["intraday_close"].isna().all().all())
         self.assertTrue(fields["fut_oi"].isna().all().all())
-        pd.testing.assert_frame_equal(fields["dhan_close"], self.ohlcv["close"])
+        pd.testing.assert_frame_equal(engine.evaluate_expression("dhan_close", fields), self.ohlcv["close"])
         self.assertIn("momentum_20", fields)
         self.assertEqual(fake.calls, [])
 
@@ -561,8 +561,10 @@ class AppEndpointTest(unittest.TestCase):
         client = web.app.test_client()
         with patch.dict(os.environ, {"DHAN_CLIENT_ID": "c", "DHAN_ACCESS_TOKEN": "t"}):
             health, meta = client.get("/api/health").get_json(), client.get("/api/meta").get_json()
-        self.assertTrue(health["dhan_configured"])
-        self.assertEqual(health["market"]["source"], "Dhan")
+        self.assertTrue(health["market_data_configured"])
+        self.assertEqual(health["market"]["source"], "Market data provider")
+        self.assertEqual(meta["market"]["source"], "Market data provider")
+        self.assertNotIn("dhan_close", meta["fields"]["native"])
         self.assertIn("vwap", meta["fields"]["native"])
         self.assertIn("fut_basis", meta["fields"]["engineered"])
         with patch.dict(os.environ, {"DHAN_CLIENT_ID": "", "DHAN_ACCESS_TOKEN": ""}), patch.dict(ds._DHAN_OVERRIDE, clear=True):
@@ -570,7 +572,26 @@ class AppEndpointTest(unittest.TestCase):
             response = client.post("/api/runs", json={"expression": "rank(close)", "start": "2025-01-02", "end": "2025-01-31"})
         self.assertEqual(plain["fields"]["native"], ds.NATIVE_FIELDS)
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.get_json()["error"]["type"], "DhanNotConfigured")
+        self.assertEqual(response.get_json()["error"]["type"], "MarketDataNotConfigured")
+
+    def test_public_run_and_legacy_formula_use_neutral_provider_labels(self):
+        import app as web
+        client = web.app.test_client()
+        stored = {
+            "id": "exp-legacy", "status": "error", "stage": "Loading Dhan daily prices",
+            "config": {"expression": "rank(dhan_close)", "data_source": "Dhan"},
+            "error": {"type": "DhanUnavailable", "message": "Dhan's instrument master could not be loaded from images.dhan.co."},
+        }
+        with patch.object(web.runs, "get", return_value=stored):
+            response = client.get("/api/runs/exp-legacy")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(b"dhan", response.data.lower())
+        self.assertEqual(response.get_json()["config"]["expression"], "rank(close)")
+        self.assertEqual(response.get_json()["error"]["type"], "MarketDataUnavailable")
+        self.assertEqual(stored["config"]["data_source"], "Dhan")
+        checked = client.post("/api/expressions/validate", json={"expression": "rank(dhan_close)"})
+        self.assertEqual(checked.status_code, 200)
+        self.assertEqual(checked.get_json()["fields"], ["close"])
 
 
 if __name__ == "__main__":

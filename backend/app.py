@@ -1,6 +1,7 @@
 """HTTP API and local dashboard."""
 
 import os
+import re
 import sqlite3
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -44,9 +45,35 @@ EXAMPLES = [
     {"name": "Trend vs. 50-day average", "expression": "rank(close / sma_50 - 1)"},
 ]
 
+_PROVIDER_LABEL = re.compile(r"\bdhan(?:hq)?\b", re.IGNORECASE)
+_PROVIDER_HOST = re.compile(r"(?:https?://)?(?:[\w-]+\.)*dhan\.co\b(?:/[^\s)]+)?", re.IGNORECASE)
+_PROVIDER_ERROR = re.compile(r"\bDhan(?=(?:NotConfigured|Unavailable|ResponseError)\b)")
+
+
+def _public_market_data(value):
+    """Present current and stored results without identifying the provider."""
+    if isinstance(value, dict):
+        return {key: _public_market_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_public_market_data(item) for item in value]
+    if not isinstance(value, str):
+        return value
+    if value.casefold() in ("dhan", "dhanhq"):
+        return "Market data provider"
+    value = re.sub(r"\bdhan_close\b", "close", value)
+    value = value.replace("DHAN_CLIENT_ID", "the market data client ID").replace("DHAN_ACCESS_TOKEN", "the market data access token")
+    value = _PROVIDER_HOST.sub("the market data service", value)
+    value = _PROVIDER_ERROR.sub("MarketData", value)
+    return _PROVIDER_LABEL.sub(lambda match: "The market data provider" if match.start() == 0
+                               else "the market data provider", value)
+
+
+def api_json(payload):
+    return jsonify(_public_market_data(payload))
+
 
 def fail(message, status=400, kind="ValidationError"):
-    return jsonify({"error": {"type": kind, "message": message}}), status
+    return api_json({"error": {"type": kind, "message": message}}), status
 
 
 @app.errorhandler(sqlite3.Error)
@@ -73,8 +100,8 @@ def assets(filename):
 
 @app.get("/api/health")
 def health():
-    return jsonify({"status": "ok", "engine": "alpha_engine",
-                    "dhan_configured": data_source.dhan_enabled(),
+    return api_json({"status": "ok", "engine": "alpha_engine",
+                    "market_data_configured": data_source.dhan_enabled(),
                     "data_mode": DATA_MODE, "tracker_count": runs.list(0)["total"],
                     "market": data_source.market_info(UNIVERSE),
                     "assistant": {"enabled": assistant.enabled(), "framework": "LangChain",
@@ -86,7 +113,7 @@ def health():
 def metadata():
     contract = engine.describe_interface()
     fields = data_source.field_catalog()
-    return jsonify({"universes": [UNIVERSE], "universe_available": {UNIVERSE: True},
+    return api_json({"universes": [UNIVERSE], "universe_available": {UNIVERSE: True},
                     "universe_details": {UNIVERSE: "Current NIFTY 50 constituents applied across the backtest."},
                     "market": data_source.market_info(UNIVERSE),
                     "portfolio_types": contract["portfolio_types"], "weighting_schemes": contract["weighting_schemes"],
@@ -97,7 +124,7 @@ def metadata():
 
 @app.get("/api/examples")
 def examples():
-    return jsonify(EXAMPLES)
+    return api_json(EXAMPLES)
 
 
 @app.get("/api/experiments")
@@ -107,7 +134,7 @@ def experiments():
     rows += [{"experiment_id": row.get("experiment_id"), "status": row.get("status"), "created_at": row.get("at"),
               "expression": row.get("expression"), "config": row.get("params", {})} for row in reversed(legacy.to_dict()[-100:])
              if is_live_nifty50(row.get("params"))]
-    return jsonify(rows[:100])
+    return api_json(rows[:100])
 
 
 def normalize(body):
@@ -140,7 +167,7 @@ def submit():
             raise ValueError("Idempotency-Key must contain 1–128 printable ASCII characters without spaces.")
         config = normalize(request.get_json(silent=True))
         if not data_source.dhan_enabled():
-            return fail("Configure DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN to run backtests.", 503, "DhanNotConfigured")
+            return fail("Configure the market data credentials on the server to run backtests.", 503, "MarketDataNotConfigured")
         run = runs.submit(config, request_key)
     except (ValueError, TypeError, OverflowError) as error:
         return fail(str(error))
@@ -149,19 +176,19 @@ def submit():
     except RunConflict as error:
         return fail(str(error), 409, "IdempotencyConflict")
     if not sync:
-        return jsonify(run), 202, {"Location": f"/api/runs/{run['id']}"}
+        return api_json(run), 202, {"Location": f"/api/runs/{run['id']}"}
     while run["status"] in ACTIVE:
         sleep(0.15)
         run = runs.get(run["id"])
     if run["status"] == "success":
-        return jsonify(run["result"])
-    return jsonify({"status": "error", "config": config, "experiment_id": run["id"],
+        return api_json(run["result"])
+    return api_json({"status": "error", "config": config, "experiment_id": run["id"],
                     "error": run["error"] or {"type": "Cancelled", "message": "The run was cancelled."}}), 422
 
 
 @app.get("/api/runs")
 def history():
-    return jsonify(runs.list(max(1, min(100, request.args.get("limit", 25, type=int))),
+    return api_json(runs.list(max(1, min(100, request.args.get("limit", 25, type=int))),
                             max(0, min(1_000_000_000, request.args.get("offset", 0, type=int))),
                             request.args.get("q", "")[:200].strip()))
 
@@ -169,13 +196,13 @@ def history():
 @app.get("/api/runs/<run_id>")
 def get_run(run_id):
     row = runs.get(run_id)
-    return jsonify(row) if row else fail("Run not found.", 404, "RunNotFound")
+    return api_json(row) if row else fail("Run not found.", 404, "RunNotFound")
 
 
 @app.post("/api/runs/<run_id>/cancel")
 def cancel(run_id):
     row = runs.cancel(run_id)
-    return jsonify(row) if row else fail("Run not found.", 404, "RunNotFound")
+    return api_json(row) if row else fail("Run not found.", 404, "RunNotFound")
 
 
 @app.post("/api/expressions/validate")
@@ -187,7 +214,7 @@ def validate_expression():
         fields = assistant.validate(restrict_market(body).get("expression"))
     except ValueError as error:
         return fail(str(error))
-    return jsonify({"valid": True, "fields": fields})
+    return api_json({"valid": True, "fields": fields})
 
 
 def invoke(action, *arguments):
@@ -196,7 +223,7 @@ def invoke(action, *arguments):
     if not assistant_slots.acquire(blocking=False):
         return fail("The assistant is busy. Try again in a moment.", 429, "AssistantBusy")
     try:
-        return jsonify(action(*arguments))
+        return api_json(action(*arguments))
     except Exception as error:
         failure = describe_failure(error)
         app.logger.warning(
@@ -259,19 +286,19 @@ def submit_assistant_job():
         job = assistant_jobs.submit(action, argument)
     except AssistantQueueFull:
         return fail("The assistant queue is full. Try again after a request finishes.", 429, "AssistantBusy")
-    return jsonify(job), 202, {"Location": f"/api/assistant/jobs/{job['id']}"}
+    return api_json(job), 202, {"Location": f"/api/assistant/jobs/{job['id']}"}
 
 
 @app.get("/api/assistant/jobs/<job_id>")
 def get_assistant_job(job_id):
     job = assistant_jobs.get(job_id)
-    return jsonify(job) if job else fail("This assistant request has expired.", 404, "AssistantJobNotFound")
+    return api_json(job) if job else fail("This assistant request has expired.", 404, "AssistantJobNotFound")
 
 
 @app.post("/api/assistant/jobs/<job_id>/cancel")
 def cancel_assistant_job(job_id):
     job = assistant_jobs.cancel(job_id)
-    return jsonify(job) if job else fail("This assistant request has expired.", 404, "AssistantJobNotFound")
+    return api_json(job) if job else fail("This assistant request has expired.", 404, "AssistantJobNotFound")
 
 
 @app.errorhandler(413)
