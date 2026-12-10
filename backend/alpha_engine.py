@@ -719,7 +719,7 @@ def build_staggered_weights(alpha_actionable: pd.DataFrame, holding_period: int,
 
 
 def compute_turnover_series(weights: pd.DataFrame) -> pd.Series:
-    return weights.diff().abs().sum(axis=1) / 2
+    return weights.sub(weights.shift(fill_value=0.0)).abs().sum(axis=1) / 2
 
 
 def apply_costs(gross_returns: pd.Series, turnover: pd.Series, transaction_cost_bps: float,
@@ -736,15 +736,33 @@ def run_staggered_backtest(alpha_actionable: pd.DataFrame, execution_price: pd.D
                             **portfolio_kwargs) -> dict:
     """Core engine: weights -> gross/net daily returns + turnover, using the
     staggered cohort weights from build_staggered_weights()."""
-    weights = build_staggered_weights(alpha_actionable, holding_period, portfolio_type=portfolio_type,
-                                       weighting=weighting, **portfolio_kwargs)
-    asset_returns = execution_price.pct_change()
-    gross_returns = (weights.shift(1).fillna(0.0) * asset_returns).sum(axis=1)
+    targets = build_staggered_weights(alpha_actionable, holding_period, portfolio_type=portfolio_type,
+                                      weighting=weighting, **portfolio_kwargs)
+    prices = execution_price.reindex_like(targets)
+    quoted = np.isfinite(prices) & prices.gt(0)
+    quotes = quoted.to_numpy()
+    allocations = targets.to_numpy(copy=True)
+    cash = np.zeros(len(targets.columns))
+    deferred_rebalance_days = 0
+    # Carry the whole prior allocation when any required trade lacks a quote.
+    # This keeps an unfillable exit from funding a replacement position.
+    for row in np.flatnonzero(~quotes.all(axis=1)):
+        previous = allocations[row - 1] if row else cash
+        if np.any((allocations[row] != previous) & ~quotes[row]):
+            allocations[row] = previous
+            deferred_rebalance_days += 1
+    weights = pd.DataFrame(allocations, index=targets.index, columns=targets.columns)
+    prior_weights = weights.shift(fill_value=0.0)
+    stale_price_days = int((prior_weights.ne(0) & ~quoted).any(axis=1).sum())
+    # Carry marks through gaps and recognize the full change when a quote returns.
+    asset_returns = prices.where(quoted).ffill().pct_change(fill_method=None)
+    gross_returns = (prior_weights * asset_returns).sum(axis=1)
     turnover = compute_turnover_series(weights)
     net_returns, costs = apply_costs(gross_returns, turnover, transaction_cost_bps, slippage_bps)
     return {
         "weights": weights, "gross_returns": gross_returns, "net_returns": net_returns,
         "turnover": turnover, "costs": costs,
+        "deferred_rebalance_days": deferred_rebalance_days, "stale_price_days": stale_price_days,
     }
 
 
@@ -807,7 +825,8 @@ def sortino_ratio(returns: pd.Series, rf_annual: float = 0.0, periods_per_year: 
     return float(excess.mean() / dvol * np.sqrt(periods_per_year)) if dvol else np.nan
 
 def max_drawdown_series(cum_returns: pd.Series) -> pd.Series:
-    running_max = cum_returns.cummax()
+    """Drawdown from the peak of a wealth series that starts at one."""
+    running_max = cum_returns.cummax().clip(lower=1)
     return cum_returns / running_max - 1
 
 def drawdown_stats(cum_returns: pd.Series, top_n: int = 3) -> dict:
@@ -1505,6 +1524,8 @@ def run_backtest(expression: str, universe: str, start: str, end: str,
             "run_at": str(datetime.now()), "data_version": data_version(),
             "pandas_version": pd.__version__, "numpy_version": np.__version__,
             "n_experiments_this_session": TRACKER.count() + 1,
+            "deferred_rebalance_days": bt["deferred_rebalance_days"],
+            "stale_price_days": bt["stale_price_days"],
             # which registered external fields the expression actually references,
             # plus their reproducibility info (source file, availability column,
             # date range) — Section 12. Simple substring match against the
