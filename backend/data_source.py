@@ -7,7 +7,7 @@ Public API - other modules should get data only through these:
   fetch_benchmark(universe, dates)     -> index level series
   field_catalog()                      -> {native, engineered, docs} of the fields currently served
   configure_dhan(id, token)            -> enable Dhan fields without environment variables
-                                          (normally: DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN in backend/.env)
+                                          (normally: PROFNITT_API_KEY / PROFNITT_TOKEN_URL in backend/.env)
   python data_source.py [UNIVERSE]     -> refresh the daily candle caches"""
 
 import ast
@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
 
 import httpx
 import numpy as np
@@ -388,8 +389,8 @@ def compute_features(ohlcv: dict) -> dict:
 # ===========================================================================
 # DhanHQ v2 daily candles, optional datasets and instrument mappings
 #
-# Enabled only when DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN are set (or configure_dhan()
-# is called). Without credentials none of these fields exist or are advertised.
+# Credentials come from the ProfNITT token service or the direct credential configuration.
+# Without credentials the optional fields are unavailable.
 # Everything below that touches the network goes through DhanClient, so it can be
 # faked in tests. NOT yet verified against the live API (no credentials were available
 # when this was written): the derivative calls pass the underlying equity's security id
@@ -405,6 +406,8 @@ DHAN_CHUNK_DAYS = {"daily": 1000, "intraday": 90, "options": 30}   # per-request
 DHAN_DATASETS = ("master", "intraday", "futures", "options")
 DHAN_REFRESH_SECONDS = 3600  # a ticker already checked this recently (for this end date) is not re-requested
 _DHAN_OVERRIDE = {}
+_PROFNITT_CACHE = {}
+_PROFNITT_LOCK = Lock()
 DHAN_RETRY_STATUSES = {429, 500, 502, 503, 504}
 DHAN_MAX_ATTEMPTS = 3
 DHAN_MAX_RETRY_DELAY = 15
@@ -418,8 +421,9 @@ class DhanResponseError(ValueError):
     """Dhan rejected a request or returned unusable chart data."""
 
 
-def _dhan_retry_delay(response, attempt):
-    default = 1.5 * (attempt + 1)
+def _dhan_retry_delay(response, attempt, *, default=None):
+    if default is None:
+        default = 1.5 * (attempt + 1)
     value = response.headers.get("Retry-After") if response is not None else None
     if not value:
         return default
@@ -444,12 +448,87 @@ def _dhan_credentials():
                  for key in ("client_id", "access_token"))
 
 
+def _profnitt_settings():
+    return (os.environ.get("PROFNITT_TOKEN_URL", "").strip(), os.environ.get("PROFNITT_API_KEY", "").strip())
+
+
+def _fetch_profnitt_credentials(settings):
+    token_url, api_key = settings
+    if not api_key.isascii() or not api_key.isprintable() or any(char.isspace() for char in api_key):
+        raise PermissionError("The market data project API key contains invalid characters.")
+    try:
+        url = httpx.URL(token_url)
+    except httpx.InvalidURL:
+        raise DhanUnavailable("The market data token service URL is invalid.") from None
+    if url.scheme != "https" or not url.host or url.userinfo:
+        raise DhanUnavailable("Configure an HTTPS market data token service URL without embedded credentials.")
+
+    for attempt in range(DHAN_MAX_ATTEMPTS):
+        try:
+            response = httpx.get(url, headers={"x-api-key": api_key, "Accept": "application/json"},
+                                 timeout=httpx.Timeout(15, connect=5), follow_redirects=False)
+        except httpx.TransportError:
+            if attempt + 1 == DHAN_MAX_ATTEMPTS:
+                raise DhanUnavailable("The market data token service could not be reached.") from None
+            time.sleep(_dhan_retry_delay(None, attempt))
+            continue
+        if response.status_code in (401, 403):
+            raise PermissionError("The market data token service rejected the project API key.")
+        if response.is_success:
+            break
+        delay = _dhan_retry_delay(response, attempt, default=5)
+        if response.status_code not in DHAN_RETRY_STATUSES or attempt + 1 == DHAN_MAX_ATTEMPTS or delay > 30:
+            raise DhanUnavailable(f"The market data token service returned HTTP {response.status_code}. Try again shortly.")
+        time.sleep(delay)
+
+    try:
+        body = response.json()
+        credentials = (body["clientId"], body["accessToken"])
+        expires_at = datetime.fromisoformat(body["expiresAt"])
+        if expires_at.utcoffset() is None or any(
+            not isinstance(value, str) or not value or not value.isascii() or not value.isprintable()
+            or any(char.isspace() for char in value) for value in credentials
+        ):
+            raise ValueError
+        expiry = expires_at.timestamp()
+    except (ValueError, TypeError, KeyError, OverflowError, OSError):
+        raise DhanUnavailable("The market data token service returned invalid credentials.") from None
+    now = time.time()
+    if expiry <= now:
+        raise DhanUnavailable("The market data token service returned expired credentials. Try again shortly.")
+    refresh_at = expiry - min(60, (expiry - now) / 2)
+    return credentials, refresh_at
+
+
+def _profnitt_credentials(settings, rejected=None):
+    # Share a single refresh across concurrent callers in the same backend process.
+    with _PROFNITT_LOCK:
+        cached = _PROFNITT_CACHE.get("credentials")
+        if (_PROFNITT_CACHE.get("settings") == settings and cached != rejected
+                and time.time() < _PROFNITT_CACHE["refresh_at"]):
+            return cached
+        _PROFNITT_CACHE.clear()
+        credentials, refresh_at = _fetch_profnitt_credentials(settings)
+        _PROFNITT_CACHE.update(settings=settings, credentials=credentials, refresh_at=refresh_at)
+        return credentials
+
+
 def dhan_enabled() -> bool:
+    settings = _profnitt_settings()
+    if any(settings):
+        return all(settings)
     return all(_dhan_credentials())
 
 
 @contextmanager
 def _dhan_client():
+    settings = _profnitt_settings()
+    if any(settings):
+        if not all(settings):
+            raise DhanUnavailable("Configure both the market data token service URL and project API key.")
+        with DhanClient(token_settings=settings) as client:
+            yield client
+        return
     credentials = _dhan_credentials()
     if not all(credentials):
         raise RuntimeError("Set DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN to load Dhan market data.")
@@ -467,11 +546,12 @@ def dhan_datasets() -> tuple:
 class DhanClient:
     """Thin DhanHQ v2 client: auth headers, rate-limit pauses, one retry policy."""
 
-    def __init__(self, client_id: str, access_token: str, transport=None):
+    def __init__(self, client_id: str = "", access_token: str = "", transport=None, *, token_settings=None):
+        self.token_settings = token_settings
+        self.credentials = (client_id, access_token)
         self.http = httpx.Client(
             base_url=DHAN_BASE_URL, timeout=httpx.Timeout(30, connect=8), transport=transport,
-            headers={"Content-Type": "application/json", "Accept": "application/json", "access-token": access_token,
-                     "client-id": client_id})
+            headers={"Content-Type": "application/json", "Accept": "application/json"})
 
     def __enter__(self):
         return self
@@ -480,9 +560,15 @@ class DhanClient:
         self.http.close()
 
     def _post(self, path: str, payload: dict, pause: float = 0.35) -> dict:
+        refreshed = False
         for attempt in range(DHAN_MAX_ATTEMPTS):
+            credentials = _profnitt_credentials(self.token_settings) if self.token_settings else self.credentials
             try:
-                response = self.http.post(path, json=payload)
+                response = self._send_chart(path, payload, credentials)
+                if response.status_code == 401 and self.token_settings and not refreshed:
+                    refreshed = True
+                    credentials = _profnitt_credentials(self.token_settings, rejected=credentials)
+                    response = self._send_chart(path, payload, credentials)
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as error:
                 if attempt + 1 == DHAN_MAX_ATTEMPTS:
                     raise DhanUnavailable("Dhan could not be reached after retries. Try the backtest again shortly.") from error
@@ -494,6 +580,10 @@ class DhanClient:
             if attempt + 1 == DHAN_MAX_ATTEMPTS or delay > DHAN_MAX_RETRY_DELAY:
                 raise DhanUnavailable(f"Dhan is temporarily unavailable (HTTP {response.status_code}). Try again shortly.")
             time.sleep(delay)
+
+    def _send_chart(self, path, payload, credentials):
+        client_id, access_token = credentials
+        return self.http.post(path, json=payload, headers={"access-token": access_token, "client-id": client_id})
 
     @staticmethod
     def _chart_response(path, response, pause):

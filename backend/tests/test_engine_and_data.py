@@ -125,6 +125,77 @@ class DhanClientTest(unittest.TestCase):
         self.assertTrue(frame.empty)
 
 
+class ProfnittCredentialsTest(unittest.TestCase):
+    settings = ("https://tokens.example.com/api/token", "project-api-key")
+
+    def setUp(self):
+        patches = (
+            patch.dict(ds._PROFNITT_CACHE, clear=True),
+            patch.object(ds.time, "time", return_value=pd.Timestamp("2026-01-05T01:00:00Z").timestamp()),
+            patch.object(ds.time, "sleep"),
+        )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def token(client_id, access_token, expiry="2026-01-06T01:00:00Z"):
+        return httpx.Response(200, json={"clientId": client_id, "accessToken": access_token, "expiresAt": expiry})
+
+    def test_market_client_refreshes_on_401_and_reuses_new_credentials(self):
+        chart_calls = []
+
+        def chart(request):
+            chart_calls.append((request.headers["client-id"], request.headers["access-token"]))
+            self.assertNotIn("x-api-key", request.headers)
+            return httpx.Response(401 if len(chart_calls) == 1 else 200, json={})
+
+        env = dict(zip(("PROFNITT_TOKEN_URL", "PROFNITT_API_KEY"), self.settings))
+        client_class = ds.DhanClient
+        with patch.dict(os.environ, env), patch.object(ds, "DhanClient",
+                  side_effect=lambda **kwargs: client_class(**kwargs, transport=httpx.MockTransport(chart))), \
+             patch.object(ds.httpx, "get", side_effect=[self.token("one", "old"), self.token("two", "new")]) as fetch:
+            self.assertTrue(ds.dhan_enabled())
+            fetch.assert_not_called()
+            with ds._dhan_client() as client:
+                client.daily(11, "NSE_EQ", "EQUITY", "2026-01-05", "2026-01-06")
+            with ds._dhan_client() as client:
+                client.daily(13, "IDX_I", "INDEX", "2026-01-05", "2026-01-06")
+        self.assertEqual(chart_calls, [("one", "old"), ("two", "new"), ("two", "new")])
+        self.assertEqual(fetch.call_count, 2)
+        for call in fetch.call_args_list:
+            self.assertEqual(str(call.args[0]), self.settings[0])
+            self.assertEqual(call.kwargs["headers"]["x-api-key"], self.settings[1])
+            self.assertFalse(call.kwargs["follow_redirects"])
+
+    def test_token_service_retries_503_and_refreshes_before_expiry(self):
+        with patch.object(ds.httpx, "get", side_effect=[
+            httpx.Response(503, headers={"Retry-After": "8"}), self.token("one", "old"),
+            self.token("two", "new", expiry="2026-01-07T01:00:00Z"),
+        ]) as fetch:
+            self.assertEqual(ds._profnitt_credentials(self.settings), ("one", "old"))
+            self.assertEqual(ds._profnitt_credentials(self.settings), ("one", "old"))
+            self.assertEqual(fetch.call_count, 2)
+            ds.time.sleep.assert_called_once_with(8)
+            ds.time.time.return_value = pd.Timestamp("2026-01-06T00:59:30Z").timestamp()
+            self.assertEqual(ds._profnitt_credentials(self.settings), ("two", "new"))
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_token_service_does_not_cache_expired_credentials(self):
+        with patch.object(ds.httpx, "get", return_value=self.token("one", "old", expiry="2026-01-04T01:00:00Z")):
+            with self.assertRaisesRegex(ds.DhanUnavailable, "expired credentials"):
+                ds._profnitt_credentials(self.settings)
+        self.assertEqual(ds._PROFNITT_CACHE, {})
+
+    def test_partial_managed_configuration_cannot_fall_back_to_direct_credentials(self):
+        with patch.dict(os.environ, {"PROFNITT_TOKEN_URL": "", "PROFNITT_API_KEY": "project-api-key",
+                                     "DHAN_CLIENT_ID": "legacy-id", "DHAN_ACCESS_TOKEN": "legacy-token"}):
+            self.assertFalse(ds.dhan_enabled())
+            with self.assertRaisesRegex(ds.DhanUnavailable, "Configure both"):
+                with ds._dhan_client():
+                    self.fail("partial configuration unexpectedly opened a client")
+
+
 def intraday_payload(day, n=75):
     start = pd.Timestamp(f"{day} 09:15", tz=IST)
     ts = [(start + pd.Timedelta(minutes=5 * i)).timestamp() for i in range(n)]
